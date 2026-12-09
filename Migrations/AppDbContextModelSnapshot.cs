@@ -360,6 +360,104 @@ namespace GUtv_backend_dotnet.Migrations
                     b.ToTable("EqPhotos");
                 });
 
+            modelBuilder.Entity("GUtv_backend_dotnet.Models.Feedback", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("Kind")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Message")
+                        .IsRequired()
+                        .HasMaxLength(3000)
+                        .HasColumnType("character varying(3000)");
+
+                    b.Property<string>("Reply")
+                        .HasMaxLength(3000)
+                        .HasColumnType("character varying(3000)");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Revision")
+                        .IsConcurrencyToken()
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Subject")
+                        .IsRequired()
+                        .HasMaxLength(120)
+                        .HasColumnType("character varying(120)");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Status", "Id");
+
+                    b.HasIndex("UserId", "Id");
+
+                    b.HasIndex("UserId", "RequestId")
+                        .IsUnique();
+
+                    b.ToTable("Feedbacks");
+                });
+
+            modelBuilder.Entity("GUtv_backend_dotnet.Models.FeedbackPhoto", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<byte[]>("Content")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("FeedbackId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(160)
+                        .HasColumnType("character varying(160)");
+
+                    b.Property<int>("Position")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("RequestId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("UserId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CreatedAt")
+                        .HasFilter("\"FeedbackId\" IS NULL");
+
+                    b.HasIndex("FeedbackId");
+
+                    b.HasIndex("UserId", "RequestId", "Position")
+                        .IsUnique();
+
+                    b.ToTable("FeedbackPhotos");
+                });
+
             modelBuilder.Entity("GUtv_backend_dotnet.Models.User", b =>
                 {
                     b.Property<int>("Id")
@@ -568,6 +666,33 @@ namespace GUtv_backend_dotnet.Migrations
                     b.Navigation("EqModel");
                 });
 
+            modelBuilder.Entity("GUtv_backend_dotnet.Models.Feedback", b =>
+                {
+                    b.HasOne("GUtv_backend_dotnet.Models.User", "User")
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("User");
+                });
+
+            modelBuilder.Entity("GUtv_backend_dotnet.Models.FeedbackPhoto", b =>
+                {
+                    b.HasOne("GUtv_backend_dotnet.Models.Feedback", "Feedback")
+                        .WithMany("Photos")
+                        .HasForeignKey("FeedbackId")
+                        .OnDelete(DeleteBehavior.Cascade);
+
+                    b.HasOne("GUtv_backend_dotnet.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Feedback");
+                });
+
             modelBuilder.Entity("GUtv_backend_dotnet.Models.UserSession", b =>
                 {
                     b.HasOne("GUtv_backend_dotnet.Models.User", "User")
@@ -600,6 +725,11 @@ namespace GUtv_backend_dotnet.Migrations
 
                     b.Navigation("EqItems");
 
+                    b.Navigation("Photos");
+                });
+
+            modelBuilder.Entity("GUtv_backend_dotnet.Models.Feedback", b =>
+                {
                     b.Navigation("Photos");
                 });
 

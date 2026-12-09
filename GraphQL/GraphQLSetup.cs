@@ -38,6 +38,8 @@ public static class GraphQLSetup
             .AddTypeExtension<CartMutations>()
             .AddTypeExtension<AnnouncementQueries>()
             .AddTypeExtension<AnnouncementMutations>()
+            .AddTypeExtension<FeedbackQueries>()
+            .AddTypeExtension<FeedbackMutations>()
             .AddSorting()
             .AddAuthorization()
             .AddMaxExecutionDepthRule(MaxExecutionDepth)

@@ -78,6 +78,9 @@ builder.Services.AddScoped<EquipmentService>();
 builder.Services.AddScoped<BookingService>();
 builder.Services.AddScoped<CartService>();
 builder.Services.AddScoped<AnnouncementService>();
+builder.Services.AddScoped<FeedbackService>();
+builder.Services.AddSingleton<FeedbackPhotoEncoder>();
+builder.Services.AddHostedService<FeedbackDraftCleanup>();
 builder.Services.AddSingleton<RequestRateLimiter>();
 
 var botToken = builder.Configuration["BotConfiguration:BotToken"]

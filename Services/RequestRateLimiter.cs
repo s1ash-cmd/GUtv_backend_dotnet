@@ -11,6 +11,8 @@ public enum RateLimitPolicy
     RegistrationPerClient,
     RefreshPerClient,
     AvatarUploadPerUser,
+    FeedbackUploadPerUser,
+    FeedbackCreatePerUser,
     TelegramLinkFailuresPerChat
 }
 
@@ -37,6 +39,8 @@ public sealed class RequestRateLimiter(TimeProvider? timeProvider = null) : IDis
         // Refresh tokens are long random values; this limit only bounds the load per address.
         [RateLimitPolicy.RefreshPerClient] = (1200, TimeSpan.FromMinutes(5)),
         [RateLimitPolicy.AvatarUploadPerUser] = (20, TimeSpan.FromMinutes(10)),
+        [RateLimitPolicy.FeedbackUploadPerUser] = (60, TimeSpan.FromHours(1)),
+        [RateLimitPolicy.FeedbackCreatePerUser] = (5, TimeSpan.FromMinutes(10)),
         [RateLimitPolicy.TelegramLinkFailuresPerChat] = (5, TimeSpan.FromMinutes(15))
     };
 

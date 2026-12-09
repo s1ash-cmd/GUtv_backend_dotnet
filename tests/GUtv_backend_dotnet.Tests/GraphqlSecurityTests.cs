@@ -248,6 +248,8 @@ public class GraphqlSecurityTests
         services.AddScoped<BookingService>();
         services.AddScoped<CartService>();
         services.AddScoped<AnnouncementService>();
+        services.AddScoped<FeedbackService>();
+        services.AddSingleton<FeedbackPhotoEncoder>();
         services.AddScoped<TelegramNotificationService>();
         services.AddSingleton<RequestRateLimiter>();
         services.AddSingleton<AvatarImageStore>();

@@ -87,6 +87,8 @@ public class PostgresSessionTests : IAsyncLifetime
         host.Services.AddScoped<UserSessionService>();
         host.Services.AddScoped<AuthService>();
         host.Services.AddScoped<EquipmentService>();
+        host.Services.AddScoped<FeedbackService>();
+        host.Services.AddSingleton<FeedbackPhotoEncoder>();
         host.Services.AddHttpContextAccessor();
         host.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
         {
@@ -102,6 +104,7 @@ public class PostgresSessionTests : IAsyncLifetime
             .WithOrigins("http://localhost:3107", "http://127.0.0.1:3107").AllowAnyHeader().AllowAnyMethod()));
         host.Services.AddGraphQLServer().AddQueryType<Query>().AddMutationType<Mutation>()
             .AddTypeExtension<UserQueries>().AddTypeExtension<UserMutation>()
+            .AddTypeExtension<FeedbackQueries>().AddTypeExtension<FeedbackMutations>()
             .AddProjections().AddFiltering().AddSorting().AddAuthorization()
             .AddType<UserRoleType>().AddType<EqCategoryType>().AddType<EqAccessType>().AddType<BookingStatusType>();
         app = host.Build();
@@ -114,6 +117,74 @@ public class PostgresSessionTests : IAsyncLifetime
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         // Cookies are passed by hand, so every request shows exactly which token it carries.
         client = new HttpClient(new HttpClientHandler { UseCookies = false }) { BaseAddress = new Uri(address) };
+    }
+
+    [PostgresFact]
+    public async Task FeedbackIsPrivateAndAnAdminReplyUpdatesOnlyTheCurrentRevision()
+    {
+        var owner = (await LoginAsync("first")).AccessToken;
+        var other = (await LoginAsync("second")).AccessToken;
+        var requestId = Guid.NewGuid();
+        const string upload = """
+            mutation($key: UUID!, $photo: String!, $position: Int!) {
+              uploadFeedbackPhoto(requestId: $key, position: $position, name: "screen.png", imageBase64: $photo)
+            }
+            """;
+        const string create = """
+            mutation($key: UUID!) {
+              createFeedback(requestId: $key, kind: PROBLEM, subject: "Calendar", message: "The calendar does not select dates", photoCount: 1) {
+                id status revision attachments { id name }
+              }
+            }
+            """;
+        const string photoQuery = "query($id: Int!) { feedbackPhoto(id: $id) }";
+        const string update = """
+            mutation($id: Int!) { updateFeedback(id: $id, revision: 1, status: CLOSED, reply: "Fixed") { revision } }
+            """;
+
+        async Task AssertRejected(string query, string? token, object? variables = null)
+        {
+            using var response = await SendAsync(query, token, variables);
+            var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.True(payload.TryGetProperty("errors", out var errors) && errors.GetArrayLength() > 0);
+        }
+
+        using var image = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(32, 24);
+        using var bytes = new MemoryStream();
+        await image.SaveAsync(bytes, new SixLabors.ImageSharp.Formats.Png.PngEncoder());
+        var photo = Convert.ToBase64String(bytes.ToArray());
+        var staged = new { key = requestId, photo, position = 0 };
+        await AssertRejected(upload, null, staged);
+        await AssertRejected(upload, owner, new { key = requestId, photo, position = 10 });
+        await QueryAsync(upload, owner, staged);
+        await QueryAsync(upload, owner, staged);
+        await AssertRejected(create, other, new { key = requestId });
+        var submitted = (await QueryAsync(create, owner, new { key = requestId })).GetProperty("createFeedback");
+        var id = submitted.GetProperty("id").GetInt32();
+        var attachment = Assert.Single(submitted.GetProperty("attachments").EnumerateArray());
+        var photoId = attachment.GetProperty("id").GetInt32();
+        var retried = (await QueryAsync(create, owner, new { key = requestId })).GetProperty("createFeedback");
+        Assert.Equal(id, retried.GetProperty("id").GetInt32());
+        Assert.Empty((await QueryAsync("{ myFeedbackPage { items { id } } }", other))
+            .GetProperty("myFeedbackPage").GetProperty("items").EnumerateArray());
+        await AssertRejected("query($id: Int!) { myFeedback(id: $id) { subject } }", other, new { id });
+        await AssertRejected(photoQuery, other, new { id = photoId });
+        await AssertRejected("{ adminFeedbackPage { items { id } } }", other);
+        await AssertRejected(update, other, new { id });
+
+        await using (var db = new AppDbContext(Options))
+        {
+            var admin = await db.Users.SingleAsync(user => user.Login == "second");
+            admin.Role = UserRole.Admin;
+            await db.SaveChangesAsync();
+        }
+        Assert.NotEmpty((await QueryAsync(photoQuery, other, new { id = photoId })).GetProperty("feedbackPhoto").GetString()!);
+        Assert.Equal(2, (await QueryAsync(update, other, new { id })).GetProperty("updateFeedback").GetProperty("revision").GetInt32());
+        await AssertRejected(update, other, new { id });
+        var closed = (await QueryAsync("query($id: Int!) { myFeedback(id: $id) { reply status } }", owner, new { id }))
+            .GetProperty("myFeedback");
+        Assert.Equal("Fixed", closed.GetProperty("reply").GetString());
+        Assert.Equal("CLOSED", closed.GetProperty("status").GetString());
     }
 
     [PostgresFact]

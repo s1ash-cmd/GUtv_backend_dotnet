@@ -17,6 +17,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
     public DbSet<CartItem> CartItems => Set<CartItem>();
     public DbSet<Announcement> Announcements => Set<Announcement>();
     public DbSet<AnnouncementDelivery> AnnouncementDeliveries => Set<AnnouncementDelivery>();
+    public DbSet<Feedback> Feedbacks => Set<Feedback>();
+    public DbSet<FeedbackPhoto> FeedbackPhotos => Set<FeedbackPhoto>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -46,6 +48,26 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         modelBuilder.Entity<AnnouncementDelivery>().Property(d => d.LastError).HasMaxLength(1000);
         modelBuilder.Entity<AnnouncementDelivery>().HasOne(d => d.Announcement).WithMany()
             .HasForeignKey(d => d.AnnouncementId).OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<Feedback>(item =>
+        {
+            item.HasIndex(f => new { f.UserId, f.RequestId }).IsUnique();
+            item.HasIndex(f => new { f.UserId, f.Id });
+            item.HasIndex(f => new { f.Status, f.Id });
+            item.Property(f => f.Subject).HasMaxLength(120);
+            item.Property(f => f.Message).HasMaxLength(3000);
+            item.Property(f => f.Reply).HasMaxLength(3000);
+            item.Property(f => f.Revision).IsConcurrencyToken();
+        });
+        modelBuilder.Entity<FeedbackPhoto>(photo =>
+        {
+            photo.HasIndex(p => new { p.UserId, p.RequestId, p.Position }).IsUnique();
+            photo.HasIndex(p => p.CreatedAt).HasFilter("\"FeedbackId\" IS NULL");
+            photo.Property(p => p.Name).HasMaxLength(160);
+            photo.HasOne<User>().WithMany().HasForeignKey(p => p.UserId).OnDelete(DeleteBehavior.Cascade);
+            photo.HasOne(p => p.Feedback).WithMany(f => f.Photos)
+                .HasForeignKey(p => p.FeedbackId).OnDelete(DeleteBehavior.Cascade);
+        });
 
         modelBuilder.Entity<User>()
             .Property(u => u.NormalizedLogin)
