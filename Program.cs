@@ -92,9 +92,9 @@ builder.Services.AddSingleton<ITelegramBotClient>(new TelegramBotClient(botToken
 builder.Services.AddSingleton<TelegramUpdateHandler>();
 builder.Services.AddSingleton<AnnouncementBotHandler>();
 builder.Services.AddScoped<TelegramNotificationService>();
-// Booking requests enqueue their notifications here instead of waiting for Telegram.
-builder.Services.AddSingleton<BookingNotificationQueue>();
-builder.Services.AddHostedService(services => services.GetRequiredService<BookingNotificationQueue>());
+// Bookings and feedback enqueue their notifications here instead of waiting for Telegram.
+builder.Services.AddSingleton<TelegramNotificationQueue>();
+builder.Services.AddHostedService(services => services.GetRequiredService<TelegramNotificationQueue>());
 if (builder.Configuration.GetValue("BotConfiguration:Enabled", true))
 {
     builder.Services.AddHostedService<TelegramBotService>();

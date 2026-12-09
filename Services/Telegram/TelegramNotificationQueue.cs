@@ -2,12 +2,12 @@ using System.Threading.Channels;
 
 namespace GUtv_backend_dotnet.Services.Telegram;
 
-// Sends booking notifications after the request that caused them has been answered.
+// Sends Telegram notifications after the request that caused them has been answered.
 // The queue lives in memory: notifications still waiting when the process stops are lost,
-// the bookings themselves are already saved.
-public sealed class BookingNotificationQueue(
+// the records themselves are already saved.
+public sealed class TelegramNotificationQueue(
     IServiceScopeFactory scopeFactory,
-    ILogger<BookingNotificationQueue> logger) : BackgroundService
+    ILogger<TelegramNotificationQueue> logger) : BackgroundService
 {
     private const int Capacity = 500;
     private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(30);
@@ -55,7 +55,7 @@ public sealed class BookingNotificationQueue(
         catch (Exception exception)
         {
             // One failed notification must not stop the ones queued behind it.
-            logger.LogError(exception, "Booking notification was not delivered");
+            logger.LogError(exception, "Telegram notification was not delivered");
         }
     }
 }

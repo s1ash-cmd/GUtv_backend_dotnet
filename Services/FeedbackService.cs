@@ -1,11 +1,13 @@
 using System.Linq.Expressions;
 using GUtv_backend_dotnet.Data;
 using GUtv_backend_dotnet.Models;
+using GUtv_backend_dotnet.Services.Telegram;
 using Microsoft.EntityFrameworkCore;
 
 namespace GUtv_backend_dotnet.Services;
 
-public sealed class FeedbackService(AppDbContext db, FeedbackPhotoEncoder encoder, RequestRateLimiter rateLimiter)
+public sealed class FeedbackService(AppDbContext db, FeedbackPhotoEncoder encoder, RequestRateLimiter rateLimiter,
+    TelegramNotificationQueue? notificationQueue = null)
 {
     public const int MaxPhotos = 10;
     public static readonly TimeSpan DraftLifetime = TimeSpan.FromDays(1);
@@ -149,6 +151,9 @@ public sealed class FeedbackService(AppDbContext db, FeedbackPhotoEncoder encode
                 throw new GraphQLException("Фото не загрузились полностью. Повторите отправку");
         }
         await tx.CommitAsync(ct);
+        var feedbackId = feedback.Id;
+        notificationQueue?.Enqueue((notifications, cancellationToken) =>
+            notifications.NotifyAdminsNewFeedback(feedbackId, cancellationToken));
         return await GetAsync(feedback.Id, userId, ct);
     }
 

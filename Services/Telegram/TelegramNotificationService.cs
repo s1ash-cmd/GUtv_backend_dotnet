@@ -15,6 +15,35 @@ public class TelegramNotificationService(
     AppDbContext db,
     ILogger<TelegramNotificationService> logger)
 {
+    public async Task NotifyAdminsNewFeedback(int id, CancellationToken cancellationToken)
+    {
+        var kind = await db.Feedbacks.AsNoTracking().Where(item => item.Id == id)
+            .Select(item => (FeedbackKind?)item.Kind).SingleOrDefaultAsync(cancellationToken);
+        if (kind is null) return;
+
+        var chatIds = await db.Users.AsNoTracking()
+            .Where(user => user.Role == UserRole.Admin && !user.Banned && user.TelegramChatId > 0)
+            .Select(user => user.TelegramChatId!.Value).Distinct().ToListAsync(cancellationToken);
+        var type = kind == FeedbackKind.Problem ? "Проблема" : "Предложение";
+        var keyboard = new InlineKeyboardMarkup(InlineKeyboardButton.WithUrl(
+            "Открыть обращение", $"https://gutvbooker.ru/dashboard/feedback?id={id}"));
+
+        foreach (var chatId in chatIds)
+        {
+            try
+            {
+                await botClient.SendMessage(chatId, $"Новое обращение №{id}\nТип: {type}",
+                    replyMarkup: keyboard, cancellationToken: cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception exception)
+            {
+                logger.LogWarning("Telegram feedback notification {FeedbackId} failed for chat {ChatId}: {ErrorType}",
+                    id, chatId, exception.GetType().Name);
+            }
+        }
+    }
+
     public Task NotifyAdminsNewBooking(Booking booking, CancellationToken cancellationToken = default) =>
         NotifyAdminsBookingSubmitted(booking, isUpdated: false, cancellationToken);
 

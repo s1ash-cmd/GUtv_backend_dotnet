@@ -10,7 +10,7 @@ namespace GUtv_backend_dotnet.Services;
 public class BookingService(
     AppDbContext db,
     TelegramNotificationService telegramNotificationService,
-    BookingNotificationQueue? notificationQueue = null)
+    TelegramNotificationQueue? notificationQueue = null)
 {
     // Unpaginated list queries predate the paged ones and are kept for old clients only.
     public const int LegacyListLimit = 200;

@@ -458,12 +458,52 @@ public class TelegramNotificationTests
     }
 
     [Fact]
+    public async Task FeedbackNotifiesLinkedAdministratorsOnceAfterCommit()
+    {
+        await using var fixture = await Fixture.CreateAsync(seedBooking: false);
+        fixture.Db.Users.AddRange(
+            new User { Login = "blocked-admin", Role = UserRole.Admin, Banned = true, TelegramChatId = 401 },
+            new User { Login = "unlinked-admin", Role = UserRole.Admin });
+        await fixture.Db.SaveChangesAsync();
+        fixture.Handler.BlockedChats.Add(AdminChat);
+
+        await using var provider = fixture.CreateNotificationServices();
+        using var queue = new TelegramNotificationQueue(provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<TelegramNotificationQueue>.Instance);
+        using var rateLimiter = new RequestRateLimiter();
+        var feedback = new FeedbackService(fixture.Db, new FeedbackPhotoEncoder(), rateLimiter, queue);
+        var key = Guid.NewGuid();
+        var created = await feedback.CreateAsync(1, key, FeedbackKind.Suggestion, "Private subject",
+            "Private description of the suggestion", 0, CancellationToken.None);
+        var retried = await feedback.CreateAsync(1, key, FeedbackKind.Suggestion, "Private subject",
+            "Private description of the suggestion", 0, CancellationToken.None);
+        Assert.Equal(created.Id, retried.Id);
+        Assert.Empty(fixture.Handler.Requests);
+
+        var drained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        queue.Enqueue((_, _) => { drained.SetResult(); return Task.CompletedTask; });
+        await queue.StartAsync(CancellationToken.None);
+        try { await drained.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
+        finally { await queue.StopAsync(CancellationToken.None); }
+
+        Assert.Equal(new[] { AdminChat, SecondAdminChat }, fixture.Handler.Requests.Select(request => request.ChatId).Order());
+        Assert.True(Assert.Single(fixture.Handler.Requests, request => request.ChatId == SecondAdminChat).Succeeded);
+        Assert.All(fixture.Handler.Requests, request =>
+        {
+            Assert.False(request.HadActiveTransaction);
+            Assert.Equal($"Новое обращение №{created.Id}\nТип: Предложение", request.Text);
+            var button = request.Payload.GetProperty("reply_markup").GetProperty("inline_keyboard")[0][0];
+            Assert.Equal($"https://gutvbooker.ru/dashboard/feedback?id={created.Id}", button.GetProperty("url").GetString());
+        });
+    }
+
+    [Fact]
     public async Task QueuedNotificationsLeaveTheRequestAndAFailedOneDoesNotStopTheRest()
     {
         await using var fixture = await Fixture.CreateAsync(seedBooking: false);
         await using var provider = fixture.CreateNotificationServices();
-        var queue = new BookingNotificationQueue(provider.GetRequiredService<IServiceScopeFactory>(),
-            NullLogger<BookingNotificationQueue>.Instance);
+        var queue = new TelegramNotificationQueue(provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<TelegramNotificationQueue>.Instance);
         var bookings = new BookingService(fixture.Db, fixture.Notifications, queue);
 
         var booking = await bookings.CreateBookingAsync(CreateInput(), 1);
