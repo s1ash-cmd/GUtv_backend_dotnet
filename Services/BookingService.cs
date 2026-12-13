@@ -371,7 +371,7 @@ public class BookingService(
     public async Task<List<CalendarBookingPayload>> GetCalendarBookingsAsync(DateTime? start = null, DateTime? end = null)
     {
         // The calendar always asks for the weeks it shows. An open-ended request would return
-        // every active booking with its owner's name, so it is refused.
+        // every visible booking with its owner's name, so it is refused.
         if (!start.HasValue || !end.HasValue)
             throw new GraphQLException("Укажите начало и конец периода календаря");
         if (start.Value >= end.Value)
@@ -380,7 +380,8 @@ public class BookingService(
             throw new GraphQLException($"Период календаря не может превышать {CalendarMaxDays} дней");
 
         var query = db.Bookings.AsNoTracking()
-            .Where(b => b.Status == BookingStatus.Pending || b.Status == BookingStatus.Approved)
+            .Where(b => b.Status == BookingStatus.Pending || b.Status == BookingStatus.Approved ||
+                        b.Status == BookingStatus.Completed)
             .Where(b => b.StartTime < end.Value && b.EndTime > start.Value);
 
         return await query

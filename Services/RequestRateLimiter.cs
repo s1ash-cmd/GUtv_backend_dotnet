@@ -8,6 +8,10 @@ public enum RateLimitPolicy
     LoginFailuresPerAccountAndClient,
     LoginFailuresPerAccount,
     LoginFailuresPerClient,
+    PasswordResetPerClient,
+    PasswordResetPerAccount,
+    PasswordResetChecksPerClient,
+    PasswordChangesPerUser,
     RegistrationPerClient,
     RefreshPerClient,
     AvatarUploadPerUser,
@@ -34,6 +38,10 @@ public sealed class RequestRateLimiter(TimeProvider? timeProvider = null) : IDis
         [RateLimitPolicy.LoginFailuresPerAccountAndClient] = (10, TimeSpan.FromMinutes(15)),
         [RateLimitPolicy.LoginFailuresPerAccount] = (30, TimeSpan.FromMinutes(15)),
         [RateLimitPolicy.LoginFailuresPerClient] = (50, TimeSpan.FromMinutes(15)),
+        [RateLimitPolicy.PasswordResetPerClient] = (20, TimeSpan.FromMinutes(30)),
+        [RateLimitPolicy.PasswordResetPerAccount] = (3, TimeSpan.FromMinutes(30)),
+        [RateLimitPolicy.PasswordResetChecksPerClient] = (600, TimeSpan.FromMinutes(1)),
+        [RateLimitPolicy.PasswordChangesPerUser] = (10, TimeSpan.FromMinutes(15)),
         [RateLimitPolicy.RegistrationPerClient] = (60, TimeSpan.FromHours(1)),
         // The site keeps the access token in memory, so every full page load refreshes it.
         // Refresh tokens are long random values; this limit only bounds the load per address.

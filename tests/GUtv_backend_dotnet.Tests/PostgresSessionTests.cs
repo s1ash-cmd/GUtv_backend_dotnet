@@ -85,6 +85,8 @@ public class PostgresSessionTests : IAsyncLifetime
         host.Services.AddSingleton<AvatarImageStore>();
         host.Services.AddScoped<UserAvatarService>();
         host.Services.AddScoped<UserSessionService>();
+        host.Services.AddScoped<PasswordService>();
+        host.Services.AddSingleton<TelegramNotificationQueue>();
         host.Services.AddScoped<AuthService>();
         host.Services.AddScoped<EquipmentService>();
         host.Services.AddScoped<FeedbackService>();
@@ -117,6 +119,66 @@ public class PostgresSessionTests : IAsyncLifetime
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         // Cookies are passed by hand, so every request shows exactly which token it carries.
         client = new HttpClient(new HttpClientHandler { UseCookies = false }) { BaseAddress = new Uri(address) };
+    }
+
+    [PostgresFact]
+    public async Task PasswordResetRequiresApprovalAndOnlyOneConcurrentSubmissionWins()
+    {
+        var old = await LoginAsync("first");
+        await using var db = new AppDbContext(Options);
+        var admin = await db.Users.SingleAsync(u => u.Id == 2);
+        admin.Role = UserRole.Admin;
+        admin.TelegramChatId = 202;
+        await db.SaveChangesAsync();
+
+        var data = await QueryAsync("mutation { requestPasswordReset(login: \" FIRST \") { token reference expiresAt } }");
+        var ticket = data.GetProperty("requestPasswordReset");
+        var token = ticket.GetProperty("token").GetString()!;
+        var request = await db.PasswordResetRequests.SingleAsync();
+        Assert.Equal(request.Reference, ticket.GetProperty("reference").GetString());
+        Assert.NotEqual(request.TokenHash, token);
+        async Task<string?> Status() => (await QueryAsync(
+            "query($token: String!) { passwordResetStatus(token: $token) }", variables: new { token }))
+            .GetProperty("passwordResetStatus").GetString();
+        async Task<bool> Reset()
+        {
+            using var response = await SendAsync(
+                "mutation($token: String!) { resetPassword(token: $token, newPassword: \"updated-pass\") }",
+                variables: new { token });
+            var body = await response.Content.ReadFromJsonAsync<JsonElement>();
+            return !body.TryGetProperty("errors", out _) && body.GetProperty("data").GetProperty("resetPassword").GetBoolean();
+        }
+
+        Assert.Equal("PENDING", await Status());
+        Assert.False(await Reset());
+        await using var scope = app!.Services.CreateAsyncScope();
+        var service = scope.ServiceProvider.GetRequiredService<PasswordService>();
+        Assert.False(await service.DecideAsync(request.Id, 999, true));
+        Assert.True(await service.DecideAsync(request.Id, 202, true));
+        Assert.False(await service.DecideAsync(request.Id, 202, false));
+        Assert.Equal("APPROVED", await Status());
+        Assert.Single(await Task.WhenAll(Reset(), Reset()), ok => ok);
+        Assert.Equal("EXPIRED", await Status());
+        await AssertRefreshRejectedAsync(old.RefreshToken);
+        var users = new UserService(db);
+        Assert.Null(await users.FindByCredentialsAsync("first", Password));
+        Assert.NotNull(await users.FindByCredentialsAsync("first", "updated-pass"));
+    }
+
+    [PostgresFact]
+    public async Task ChangingPasswordRequiresCurrentPasswordAndKeepsOnlyThisSession()
+    {
+        var current = await LoginAsync("first");
+        var other = await LoginAsync("first");
+        const string change = "mutation($current: String!) { changePassword(currentPassword: $current, newPassword: \"updated-pass\") }";
+        using var rejected = await SendAsync(change, current.AccessToken, new { current = "wrong" });
+        Assert.True((await rejected.Content.ReadFromJsonAsync<JsonElement>()).TryGetProperty("errors", out _));
+        var result = await QueryAsync(change, current.AccessToken, new { current = Password });
+        Assert.True(result.GetProperty("changePassword").GetBoolean());
+        await AssertRefreshRejectedAsync(other.RefreshToken);
+        await RefreshAsync(current.RefreshToken);
+        await using var db = new AppDbContext(Options);
+        Assert.NotNull(await new UserService(db).FindByCredentialsAsync("first", "updated-pass"));
     }
 
     [PostgresFact]

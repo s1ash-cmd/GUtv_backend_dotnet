@@ -16,12 +16,15 @@ public class UserSessionService(AppDbContext db, UserService userService, AuthSe
         Guid.TryParse(principal?.FindFirstValue("sid"), out var id) && id != Guid.Empty
             ? id : throw new GraphQLException("Недействительная сессия");
 
-    public async Task<RefreshedSession> CreateAsync(int userId, string? userAgent)
+    public async Task<RefreshedSession> CreateAsync(int userId, string? userAgent, string? verifiedPasswordHash = null)
     {
         await using var transaction = await db.Database.BeginTransactionAsync();
         try
         {
             var user = await LockUserAsync(userId);
+            // A concurrent reset may have committed between credential verification and this lock.
+            if (verifiedPasswordHash != null && verifiedPasswordHash != user.PasswordHash)
+                throw new GraphQLException("Неверный логин или пароль");
             user = await userService.EnsureRoleUpgradeOnAuthorizationAsync(user);
             var now = DateTime.UtcNow;
             var token = authService.GenerateRefreshToken();
@@ -107,7 +110,7 @@ public class UserSessionService(AppDbContext db, UserService userService, AuthSe
         return true;
     }
 
-    private async Task<User> LockUserAsync(int userId)
+    internal async Task<User> LockUserAsync(int userId)
     {
         // SQLite regression tests serialize writes in their database transaction.
         var query = db.Database.IsNpgsql()

@@ -12,6 +12,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using GUtv_backend_dotnet.Services.Telegram.Commands;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -24,6 +25,82 @@ public class TelegramNotificationTests
     private const long OwnerChat = 101;
     private const long AdminChat = 201;
     private const long SecondAdminChat = 301;
+
+    [Fact]
+    public async Task UnknownLoginCannotNotifyAdminsOrBeApprovedAndSharesTheSameRateLimit()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await using var provider = fixture.CreateNotificationServices();
+        await using var scope = provider.CreateAsyncScope();
+        var passwords = scope.ServiceProvider.GetRequiredService<PasswordService>();
+        var context = new Microsoft.AspNetCore.Http.HttpContextAccessor();
+        using var limiter = new RequestRateLimiter();
+        var mutation = new GraphQL.Mutations.UserMutation();
+        var ticket = await mutation.RequestPasswordReset("missing", passwords, context, limiter);
+        var request = await fixture.Db.PasswordResetRequests.SingleAsync();
+        await fixture.Notifications.NotifyAdminsPasswordReset(request.Id, default);
+        Assert.Empty(fixture.Handler.Requests);
+        Assert.False(await passwords.DecideAsync(request.Id, AdminChat, true));
+        Assert.Equal(PasswordResetStatus.Pending, await passwords.StatusAsync(ticket.Token));
+        await mutation.RequestPasswordReset("Missing", passwords, context, limiter);
+        await mutation.RequestPasswordReset(" missing ", passwords, context, limiter);
+        var error = await Assert.ThrowsAsync<GraphQLException>(() =>
+            mutation.RequestPasswordReset("MISSING", passwords, context, limiter));
+        Assert.True(RequestRateLimiter.IsRateLimited(error));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task PasswordResetGoesOnlyToActiveAdminsAndTheirFirstDecisionWins(bool approve)
+    {
+        await using var fixture = await Fixture.CreateAsync(ownerChat: null);
+        var db = fixture.Db;
+        var second = await db.Users.FindAsync(3);
+        second!.Banned = true;
+        await db.SaveChangesAsync();
+        await using var provider = fixture.CreateNotificationServices();
+        await using var scope = provider.CreateAsyncScope();
+        var passwords = scope.ServiceProvider.GetRequiredService<PasswordService>();
+        var ticket = await passwords.RequestAsync("owner");
+        var request = await db.PasswordResetRequests.AsNoTracking().SingleAsync();
+        await fixture.Notifications.NotifyAdminsPasswordReset(request.Id, default);
+        var sent = Assert.Single(fixture.Handler.Requests);
+        Assert.Equal(AdminChat, sent.ChatId);
+        Assert.Contains(ticket.Reference, sent.Text);
+        Assert.Contains("owner", sent.Text);
+        Assert.DoesNotContain(ticket.Token, sent.Payload.ToString());
+        var buttons = sent.Payload.GetProperty("reply_markup").GetProperty("inline_keyboard")[0];
+        var callback = buttons[approve ? 0 : 1].GetProperty("callback_data").GetString();
+        Assert.False(await passwords.DecideAsync(request.Id, SecondAdminChat, true));
+        Assert.False(await passwords.DecideAsync(request.Id, OwnerChat, true));
+        var handler = provider.GetRequiredService<TelegramUpdateHandler>();
+        await handler.HandleUpdateAsync(provider.GetRequiredService<ITelegramBotClient>(), new Telegram.Bot.Types.Update
+        {
+            CallbackQuery = new Telegram.Bot.Types.CallbackQuery
+            {
+                Id = "callback", Data = callback, ChatInstance = "private",
+                From = new Telegram.Bot.Types.User { Id = AdminChat, FirstName = "Admin" },
+                Message = new Telegram.Bot.Types.Message
+                {
+                    Id = 1, Text = sent.Text,
+                    Chat = new Telegram.Bot.Types.Chat { Id = AdminChat, Type = Telegram.Bot.Types.Enums.ChatType.Private }
+                }
+            }
+        }, default);
+        Assert.Equal(approve ? PasswordResetStatus.Approved : PasswordResetStatus.Rejected,
+            await passwords.StatusAsync(ticket.Token));
+        second.Banned = false;
+        await db.SaveChangesAsync();
+        Assert.False(await passwords.DecideAsync(request.Id, SecondAdminChat, !approve));
+        Assert.Equal(PasswordResetStatus.Expired, await passwords.StatusAsync(ticket.Reference));
+        await Assert.ThrowsAsync<GraphQLException>(() => passwords.ResetAsync(ticket.Token, "short"));
+        if (!approve)
+            await Assert.ThrowsAsync<GraphQLException>(() => passwords.ResetAsync(ticket.Token, "new-password"));
+        await db.PasswordResetRequests.ExecuteUpdateAsync(s => s.SetProperty(r => r.ExpiresAt, DateTime.UtcNow.AddMinutes(-1)));
+        Assert.Equal(PasswordResetStatus.Expired, await passwords.StatusAsync(ticket.Token));
+        await Assert.ThrowsAsync<GraphQLException>(() => passwords.ResetAsync(ticket.Token, "new-password"));
+    }
 
     [Theory]
     [InlineData(UserRole.User)]
@@ -647,6 +724,7 @@ public class TelegramNotificationTests
         {
             var connection = new SqliteConnection("Data Source=:memory:");
             await connection.OpenAsync();
+            connection.CreateFunction("btrim", (string value) => value.Trim());
             var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite(connection)
                 .AddInterceptors(new AdvisoryLockInterceptor());
             if (transactionInterceptor is not null) options.AddInterceptors(transactionInterceptor);
@@ -679,6 +757,13 @@ public class TelegramNotificationTests
             var services = new ServiceCollection();
             services.AddLogging();
             services.AddSingleton<ITelegramBotClient>(_bot);
+            services.AddSingleton<IConfiguration>(new ConfigurationBuilder().Build());
+            services.AddSingleton<TelegramNotificationQueue>();
+            services.AddSingleton<TelegramUpdateHandler>();
+            services.AddScoped<PasswordService>();
+            services.AddScoped<UserSessionService>();
+            services.AddScoped<UserService>();
+            services.AddScoped<AuthService>();
             services.AddScoped<AppDbContext>(_ => new NotificationTestDbContext(
                 new DbContextOptionsBuilder<AppDbContext>().UseSqlite(_connection).Options));
             services.AddScoped<TelegramNotificationService>();
@@ -747,7 +832,13 @@ public class TelegramNotificationTests
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Assert.EndsWith("/sendMessage", request.RequestUri!.AbsolutePath);
+            if (request.RequestUri!.AbsolutePath.EndsWith("/answerCallbackQuery"))
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"ok\":true,\"result\":true}", Encoding.UTF8, "application/json")
+                };
+            Assert.True(request.RequestUri.AbsolutePath.EndsWith("/sendMessage") ||
+                        request.RequestUri.AbsolutePath.EndsWith("/editMessageText"));
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
             var payload = body.RootElement.Clone();
             var chatIdValue = payload.GetProperty("chat_id");

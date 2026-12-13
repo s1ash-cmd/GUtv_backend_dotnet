@@ -458,6 +458,36 @@ namespace GUtv_backend_dotnet.Migrations
                     b.ToTable("FeedbackPhotos");
                 });
 
+            modelBuilder.Entity("GUtv_backend_dotnet.Models.PasswordResetRequest", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<bool?>("Approved")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<int?>("UserId")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.HasIndex("UserId");
+
+                    b.ToTable("PasswordResetRequests");
+                });
+
             modelBuilder.Entity("GUtv_backend_dotnet.Models.User", b =>
                 {
                     b.Property<int>("Id")
@@ -691,6 +721,14 @@ namespace GUtv_backend_dotnet.Migrations
                         .IsRequired();
 
                     b.Navigation("Feedback");
+                });
+
+            modelBuilder.Entity("GUtv_backend_dotnet.Models.PasswordResetRequest", b =>
+                {
+                    b.HasOne("GUtv_backend_dotnet.Models.User", null)
+                        .WithMany()
+                        .HasForeignKey("UserId")
+                        .OnDelete(DeleteBehavior.Cascade);
                 });
 
             modelBuilder.Entity("GUtv_backend_dotnet.Models.UserSession", b =>

@@ -11,6 +11,13 @@ namespace GUtv_backend_dotnet.GraphQL.Queries;
 [ExtendObjectType(typeof(Query))]
 public class UserQueries
 {
+    public Task<PasswordResetStatus> GetPasswordResetStatus(string token, [Service] PasswordService passwords,
+        IHttpContextAccessor context, RequestRateLimiter limiter)
+    {
+        limiter.Acquire(RateLimitPolicy.PasswordResetChecksPerClient, RequestRateLimiter.ClientKey(context.HttpContext));
+        return passwords.StatusAsync(token);
+    }
+
     [Authorize]
     public Task<List<UserSessionPayload>> GetMySessions(IHttpContextAccessor httpContextAccessor,
         EquipmentService equipmentService, UserSessionService sessionService)

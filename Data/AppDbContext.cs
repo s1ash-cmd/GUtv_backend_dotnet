@@ -6,6 +6,7 @@ namespace GUtv_backend_dotnet.Data;
 public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(options)
 {
     public DbSet<User> Users => Set<User>();
+    public DbSet<PasswordResetRequest> PasswordResetRequests => Set<PasswordResetRequest>();
     public DbSet<UserSession> UserSessions => Set<UserSession>();
     public DbSet<EqModel> EqModels => Set<EqModel>();
     public DbSet<EqItem> EqItems => Set<EqItem>();
@@ -26,6 +27,11 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
         modelBuilder.Entity<User>().Property(u => u.BanReason).HasMaxLength(1000);
         modelBuilder.Entity<User>().Property(u => u.AvatarUrl).HasMaxLength(128);
+
+        modelBuilder.Entity<PasswordResetRequest>().HasIndex(r => r.TokenHash).IsUnique();
+        modelBuilder.Entity<PasswordResetRequest>().Property(r => r.TokenHash).HasMaxLength(64);
+        modelBuilder.Entity<PasswordResetRequest>().HasOne<User>().WithMany()
+            .HasForeignKey(r => r.UserId).OnDelete(DeleteBehavior.Cascade);
 
         modelBuilder.Entity<UserSession>().HasIndex(s => s.RefreshTokenHash).IsUnique();
         modelBuilder.Entity<UserSession>().Property(s => s.RefreshTokenHash).HasMaxLength(64);

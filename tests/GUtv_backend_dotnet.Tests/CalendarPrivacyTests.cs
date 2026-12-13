@@ -13,7 +13,7 @@ namespace GUtv_backend_dotnet.Tests;
 public class CalendarPrivacyTests
 {
     [Fact]
-    public async Task Calendar_projects_active_bookings_and_contact_without_loading_private_entities()
+    public async Task Calendar_projects_active_and_completed_bookings_and_contact_without_loading_private_entities()
     {
         await using var db = new AppDbContext(new DbContextOptionsBuilder<AppDbContext>()
             .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
@@ -46,7 +46,8 @@ public class CalendarPrivacyTests
         var service = new BookingService(db, null!);
         var bookings = await service.GetCalendarBookingsAsync(start.AddMinutes(30), start.AddHours(1));
 
-        Assert.Equal(2, bookings.Count);
+        Assert.Equal(new[] { BookingStatus.Pending, BookingStatus.Approved, BookingStatus.Completed },
+            bookings.Select(booking => booking.Status).Order());
         Assert.All(bookings, booking =>
         {
             Assert.Equal("Участник", booking.UserName);

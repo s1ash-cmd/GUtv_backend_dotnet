@@ -15,6 +15,45 @@ public class TelegramNotificationService(
     AppDbContext db,
     ILogger<TelegramNotificationService> logger)
 {
+    public async Task NotifyAdminsPasswordReset(Guid id, CancellationToken cancellationToken)
+    {
+        var now = DateTime.UtcNow;
+        var request = await db.PasswordResetRequests.AsNoTracking()
+            .SingleOrDefaultAsync(r => r.Id == id && r.Approved == null && r.ExpiresAt > now, cancellationToken);
+        if (request?.UserId == null) return;
+        var user = await db.Users.AsNoTracking().SingleAsync(u => u.Id == request.UserId, cancellationToken);
+        var text = $"<b>Сброс пароля №{request.Reference}</b>\n" +
+            $"Аккаунт #{user.Id} · логин <code>{LimitHtmlText(user.Login.ReplaceLineEndings(" "), 200)}</code>\n" +
+            $"{LimitHtmlText(user.Name.ReplaceLineEndings(" "), 200)}\n\n" +
+            "Свяжитесь с владельцем по знакомому каналу и попросите назвать номер заявки с экрана. " +
+            "Подтвердите только при совпадении. Заявка действует 30 минут.";
+        var keyboard = new InlineKeyboardMarkup(new[]
+        {
+            new[]
+            {
+                InlineKeyboardButton.WithCallbackData("Подтвердить", $"reset:approve:{id:N}"),
+                InlineKeyboardButton.WithCallbackData("Отклонить", $"reset:reject:{id:N}")
+            }
+        });
+        var chats = await db.Users.AsNoTracking()
+            .Where(u => u.Role == UserRole.Admin && !u.Banned && u.TelegramChatId > 0)
+            .Select(u => u.TelegramChatId!.Value).Distinct().ToListAsync(cancellationToken);
+        foreach (var chat in chats)
+        {
+            try
+            {
+                await botClient.SendMessage(chat, text, parseMode: ParseMode.Html,
+                    replyMarkup: keyboard, cancellationToken: cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                logger.LogWarning("Password reset notification failed for chat {ChatId}: {ErrorType}",
+                    chat, ex.GetType().Name);
+            }
+        }
+    }
+
     public async Task NotifyAdminsNewFeedback(int id, CancellationToken cancellationToken)
     {
         var kind = await db.Feedbacks.AsNoTracking().Where(item => item.Id == id)

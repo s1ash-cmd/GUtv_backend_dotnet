@@ -152,6 +152,24 @@ public class TelegramUpdateHandler
                 return;
 
             var data = callbackQuery.Data;
+            if (data?.StartsWith("reset:", StringComparison.Ordinal) == true)
+            {
+                var fields = data.Split(':');
+                using var resetScope = _serviceProvider.CreateScope();
+                var approved = fields[1] == "approve";
+                var handled = fields.Length == 3 && fields[1] is "approve" or "reject" &&
+                    Guid.TryParseExact(fields[2], "N", out var id) &&
+                    await resetScope.ServiceProvider.GetRequiredService<PasswordService>()
+                        .DecideAsync(id, message.Chat.Id, approved);
+                var result = !handled ? "Заявка уже обработана, истекла или у вас нет прав."
+                    : approved ? "Сброс подтверждён. Пользователь может задать пароль на сайте." : "Заявка отклонена.";
+                await botClient.AnswerCallbackQuery(callbackQuery.Id, result, showAlert: true,
+                    cancellationToken: cancellationToken);
+                if (handled)
+                    await botClient.EditMessageText(message.Chat.Id, message.MessageId,
+                        $"{message.Text}\n\n{result}", cancellationToken: cancellationToken);
+                return;
+            }
             if (data?.StartsWith("announce:", StringComparison.Ordinal) == true)
             {
                 await _serviceProvider.GetRequiredService<AnnouncementBotHandler>()

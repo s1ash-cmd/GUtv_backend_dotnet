@@ -74,6 +74,7 @@ builder.Services.AddScoped<EquipmentPhotoService>();
 builder.Services.AddScoped<UserAvatarService>();
 builder.Services.AddScoped<AuthService>();
 builder.Services.AddScoped<UserSessionService>();
+builder.Services.AddScoped<PasswordService>();
 builder.Services.AddScoped<EquipmentService>();
 builder.Services.AddScoped<BookingService>();
 builder.Services.AddScoped<CartService>();

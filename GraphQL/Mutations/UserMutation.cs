@@ -26,7 +26,8 @@ public class UserMutation
             role,
             joinYear: null);
 
-        var session = await sessionService.CreateAsync(user.Id, httpContextAccessor.HttpContext?.Request.Headers.UserAgent.ToString());
+        var session = await sessionService.CreateAsync(user.Id,
+            httpContextAccessor.HttpContext?.Request.Headers.UserAgent.ToString(), user.PasswordHash);
         return SignIn(httpContextAccessor.HttpContext, session);
     }
 
@@ -47,8 +48,34 @@ public class UserMutation
                     await userService.FindByCredentialsAsync(input.Login, input.Password)
                     ?? throw new GraphQLException("Неверный логин или пароль"))));
 
-        var session = await sessionService.CreateAsync(user.Id, httpContextAccessor.HttpContext?.Request.Headers.UserAgent.ToString());
+        var session = await sessionService.CreateAsync(user.Id,
+            httpContextAccessor.HttpContext?.Request.Headers.UserAgent.ToString(), user.PasswordHash);
         return SignIn(httpContextAccessor.HttpContext, session);
+    }
+
+    public Task<PasswordResetTicket> RequestPasswordReset(string login, [Service] PasswordService passwords,
+        IHttpContextAccessor context, RequestRateLimiter limiter)
+    {
+        limiter.Acquire(RateLimitPolicy.PasswordResetPerClient, RequestRateLimiter.ClientKey(context.HttpContext));
+        limiter.Acquire(RateLimitPolicy.PasswordResetPerAccount, RequestRateLimiter.AccountKey(login));
+        return passwords.RequestAsync(login);
+    }
+
+    public Task<bool> ResetPassword(string token, string newPassword, [Service] PasswordService passwords,
+        IHttpContextAccessor context, RequestRateLimiter limiter)
+    {
+        limiter.Acquire(RateLimitPolicy.PasswordResetChecksPerClient, RequestRateLimiter.ClientKey(context.HttpContext));
+        return passwords.ResetAsync(token, newPassword);
+    }
+
+    [Authorize]
+    public Task<bool> ChangePassword(string currentPassword, string newPassword, [Service] PasswordService passwords,
+        IHttpContextAccessor context, EquipmentService equipment, RequestRateLimiter limiter)
+    {
+        var principal = context.HttpContext?.User;
+        var userId = equipment.GetRequiredUserId(principal);
+        limiter.Acquire(RateLimitPolicy.PasswordChangesPerUser, userId.ToString());
+        return passwords.ChangeAsync(userId, UserSessionService.GetRequiredSessionId(principal), currentPassword, newPassword);
     }
 
     // The site sends no argument: its refresh token is the HttpOnly cookie. Pages opened
