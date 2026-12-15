@@ -1,10 +1,12 @@
+using System.Security.Cryptography;
+using System.Text;
 using GUtv_backend_dotnet.Data;
 using GUtv_backend_dotnet.Models;
 using Microsoft.EntityFrameworkCore;
 
 namespace GUtv_backend_dotnet.Services;
 
-public class AnnouncementService(AppDbContext db)
+public class AnnouncementService(AppDbContext db, AnnouncementImageStore images)
 {
     public const int MaxTitleLength = 100;
     public const int MaxBodyLength = 3000;
@@ -27,11 +29,15 @@ public class AnnouncementService(AppDbContext db)
     }
 
     public async Task<Announcement> PublishAsync(
-        int authorId, Guid requestId, string title, string body, CancellationToken ct)
+        int authorId, Guid requestId, string title, string body, CancellationToken ct, string? imageBase64 = null)
     {
         Validate(title, body);
         if (requestId == Guid.Empty)
             throw new GraphQLException("Не указан идентификатор публикации");
+
+        if (imageBase64 is not null && imageBase64.Length > (ImageFileStore.MaxFileSize + 2) / 3 * 4)
+            throw new GraphQLException("Фото должно быть не больше 5 МБ");
+        var photoHash = imageBase64 is null ? null : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(imageBase64)));
 
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         // Serializes duplicate submissions, including a repeated Telegram callback.
@@ -43,28 +49,34 @@ public class AnnouncementService(AppDbContext db)
         var existing = await db.Announcements.SingleOrDefaultAsync(a => a.RequestId == requestId, ct);
         if (existing is not null)
         {
-            if (existing.AuthorId != authorId || existing.Title != title.Trim() || existing.Body != body.Trim())
+            if (existing.AuthorId != authorId || existing.Title != title.Trim() || existing.Body != body.Trim() || existing.PhotoHash != photoHash)
                 throw new GraphQLException("Этот идентификатор уже использован для другой публикации");
             await transaction.CommitAsync(ct);
             return existing;
         }
 
-        var announcement = new Announcement
+        var photoUrl = imageBase64 is null ? null : await images.SaveAsync(imageBase64, ct);
+        try
         {
-            Title = title.Trim(), Body = body.Trim(), AuthorId = authorId,
-            AuthorName = author.Name, CreatedAt = DateTime.UtcNow, RequestId = requestId
-        };
-        db.Announcements.Add(announcement);
-        var chats = await db.Users.AsNoTracking()
-            .Where(u => !u.Banned && u.TelegramChatId > 0)
-            .Select(u => u.TelegramChatId!.Value).Distinct().ToListAsync(ct);
-        db.AnnouncementDeliveries.AddRange(chats.Select(chat => new AnnouncementDelivery
-        {
-            Announcement = announcement, ChatId = chat, NextAttemptAt = announcement.CreatedAt
-        }));
-        await db.SaveChangesAsync(ct);
-        await transaction.CommitAsync(ct);
-        return announcement;
+            var announcement = new Announcement
+            {
+                Title = title.Trim(), Body = body.Trim(), AuthorId = authorId,
+                PhotoUrl = photoUrl, PhotoHash = photoHash,
+                AuthorName = author.Name, CreatedAt = DateTime.UtcNow, RequestId = requestId
+            };
+            db.Announcements.Add(announcement);
+            var chats = await db.Users.AsNoTracking()
+                .Where(u => !u.Banned && u.TelegramChatId > 0)
+                .Select(u => u.TelegramChatId!.Value).Distinct().ToListAsync(ct);
+            db.AnnouncementDeliveries.AddRange(chats.Select(chat => new AnnouncementDelivery
+            {
+                Announcement = announcement, ChatId = chat, NextAttemptAt = announcement.CreatedAt
+            }));
+            await db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+            return announcement;
+        }
+        catch { images.Delete(photoUrl); throw; }
     }
 
     public async Task<bool> DeleteAsync(int announcementId, int adminId, CancellationToken ct)
@@ -87,6 +99,7 @@ public class AnnouncementService(AppDbContext db)
         db.Announcements.Remove(announcement);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
+        images.Delete(announcement.PhotoUrl);
         return true;
     }
 }

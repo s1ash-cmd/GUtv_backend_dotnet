@@ -3,6 +3,8 @@ using GUtv_backend_dotnet.Services.Telegram.Commands;
 using Microsoft.EntityFrameworkCore;
 using Telegram.Bot;
 using Telegram.Bot.Exceptions;
+using Telegram.Bot.Types;
+using SixLabors.ImageSharp;
 
 namespace GUtv_backend_dotnet.Services.Telegram;
 
@@ -57,10 +59,27 @@ public class AnnouncementDeliveryWorker(
             {
                 var a = delivery.Announcement;
                 var message = TelegramText.AnnouncementMessage(a.AuthorName, a.Title, a.Body);
-                await bot.SendMessage(delivery.ChatId,
-                    message.Text,
-                    entities: message.Entities,
-                    cancellationToken: ct);
+                if (a.PhotoUrl is not null)
+                {
+                    var images = scope.ServiceProvider.GetRequiredService<AnnouncementImageStore>();
+                    var filename = System.IO.Path.GetFileName(a.PhotoUrl);
+                    await using var photo = File.OpenRead(images.GetPath(filename)
+                        ?? throw new InvalidOperationException("Фото объявления не найдено"));
+                    using var decoded = await Image.LoadAsync(photo, ct);
+                    await using var jpeg = new MemoryStream();
+                    await decoded.SaveAsJpegAsync(jpeg, ct);
+                    jpeg.Position = 0;
+                    await bot.SendPhoto(delivery.ChatId, InputFile.FromStream(jpeg, "photo.jpg"),
+                        caption: message.Text.Length <= 1024 ? message.Text : null,
+                        captionEntities: message.Text.Length <= 1024 ? message.Entities : null,
+                        cancellationToken: ct);
+                    if (message.Text.Length > 1024)
+                        await bot.SendMessage(delivery.ChatId, message.Text, entities: message.Entities, cancellationToken: ct);
+                }
+                else
+                {
+                    await bot.SendMessage(delivery.ChatId, message.Text, entities: message.Entities, cancellationToken: ct);
+                }
                 delivery.SentAt = DateTime.UtcNow;
                 delivery.LastError = null;
             }

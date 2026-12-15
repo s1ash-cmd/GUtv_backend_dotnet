@@ -11,9 +11,9 @@ public class AnnouncementMutations
     public Task<Announcement> PublishAnnouncement(
         string title, string body, Guid requestId,
         IHttpContextAccessor httpContextAccessor, EquipmentService equipmentService,
-        AnnouncementService service, CancellationToken cancellationToken) =>
+        AnnouncementService service, CancellationToken cancellationToken, string? imageBase64 = null) =>
         service.PublishAsync(equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User),
-            requestId, title, body, cancellationToken);
+            requestId, title, body, cancellationToken, imageBase64);
 
     [Authorize(Roles = ["Admin"])]
     public Task<bool> DeleteAnnouncement(

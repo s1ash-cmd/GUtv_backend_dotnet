@@ -247,6 +247,7 @@ public class GraphqlSecurityTests
         services.AddScoped<EquipmentPhotoService>();
         services.AddScoped<BookingService>();
         services.AddScoped<CartService>();
+        services.AddSingleton<AnnouncementImageStore>();
         services.AddScoped<AnnouncementService>();
         services.AddScoped<FeedbackService>();
         services.AddSingleton<FeedbackPhotoEncoder>();
