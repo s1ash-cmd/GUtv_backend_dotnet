@@ -83,7 +83,7 @@ jobs:
               local_url="$(printf '%s' "$first_url" | sed -E 's#://(0\.0\.0\.0|\*|\+|\[::\])#://127.0.0.1#')"
               health_url="${local_url%/}/health"
             else
-              health_url="http://127.0.0.1:5000/health"
+              health_url="http://127.0.0.1:8080/health"
             fi
           fi
 
