@@ -9,25 +9,35 @@ namespace GUtv_backend_dotnet.GraphQL.Queries;
 public class CartQueries
 {
     [Authorize]
+    public Task<List<CartModelEquipmentOptions>> GetCartEquipmentOptionsBatch(
+        int[] eqModelIds,
+        DateTime? start,
+        DateTime? end,
+        IHttpContextAccessor httpContextAccessor,
+        CartService cartService)
+    {
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        return cartService.GetEquipmentOptionsBatchAsync(userId, eqModelIds, start, end);
+    }
+
+    [Authorize]
     public Task<List<CartEquipmentOption>> GetCartEquipmentOptions(
         int eqModelId,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         CartService cartService,
         DateTime? start = null,
         DateTime? end = null)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return cartService.GetEquipmentOptionsAsync(userId, eqModelId, start, end);
     }
 
     [Authorize]
     public Task<Cart> MyCart(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         CartService cartService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return cartService.GetOrCreateCartAsync(userId);
     }
 }

@@ -79,32 +79,53 @@ public sealed class FeedbackService(AppDbContext db, FeedbackPhotoEncoder encode
         if (requestId == Guid.Empty || position is < 0 or >= MaxPhotos)
             throw new GraphQLException("К обращению можно прикрепить до 10 фото");
 
-        await using var tx = await db.Database.BeginTransactionAsync(ct);
-        await LockUserAsync(userId, ct);
-        if (await db.FeedbackPhotos.AnyAsync(photo =>
+        // Fast pre-checks outside the lock so retries and already-sent requests avoid encoding work.
+        if (await db.FeedbackPhotos.AsNoTracking().AnyAsync(photo =>
             photo.UserId == userId && photo.RequestId == requestId && photo.Position == position, ct))
             return true;
 
-        if (await db.Feedbacks.AnyAsync(item => item.UserId == userId && item.RequestId == requestId, ct))
+        if (await db.Feedbacks.AsNoTracking().AnyAsync(item => item.UserId == userId && item.RequestId == requestId, ct))
             throw new GraphQLException("Это обращение уже отправлено");
-
-        rateLimiter.Acquire(RateLimitPolicy.FeedbackUploadPerUser, userId.ToString());
-        var pending = db.FeedbackPhotos.Where(photo => photo.UserId == userId && photo.FeedbackId == null);
-        await pending.Where(photo => photo.CreatedAt < DateTime.UtcNow - DraftLifetime).ExecuteDeleteAsync(ct);
-        if (await pending.CountAsync(ct) >= 60)
-            throw new GraphQLException("Слишком много фото в незавершённых обращениях. Попробуйте позже");
 
         var displayName = System.IO.Path.GetFileName(name.Replace('\\', '/')).Replace("\0", "").Trim();
         if (displayName.Length == 0) displayName = "Фото";
         if (displayName.Length > 160) displayName = displayName[..160];
-        db.FeedbackPhotos.Add(new FeedbackPhoto
+
+        // Encode outside the DB transaction/advisory lock so image CPU work never holds a DB connection lock.
+        var content = await encoder.EncodeAsync(imageBase64, ct);
+
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        try
         {
-            UserId = userId, RequestId = requestId, Position = position, Name = displayName,
-            Content = await encoder.EncodeAsync(imageBase64, ct), CreatedAt = DateTime.UtcNow
-        });
-        await db.SaveChangesAsync(ct);
-        await tx.CommitAsync(ct);
-        return true;
+            await LockUserAsync(userId, ct);
+            if (await db.FeedbackPhotos.AnyAsync(photo =>
+                photo.UserId == userId && photo.RequestId == requestId && photo.Position == position, ct))
+                return true;
+
+            if (await db.Feedbacks.AnyAsync(item => item.UserId == userId && item.RequestId == requestId, ct))
+                throw new GraphQLException("Это обращение уже отправлено");
+
+            rateLimiter.Acquire(RateLimitPolicy.FeedbackUploadPerUser, userId.ToString());
+            var pending = db.FeedbackPhotos.Where(photo => photo.UserId == userId && photo.FeedbackId == null);
+            await pending.Where(photo => photo.CreatedAt < DateTime.UtcNow - DraftLifetime).ExecuteDeleteAsync(ct);
+            if (await pending.CountAsync(ct) >= 60)
+                throw new GraphQLException("Слишком много фото в незавершённых обращениях. Попробуйте позже");
+
+            db.FeedbackPhotos.Add(new FeedbackPhoto
+            {
+                UserId = userId, RequestId = requestId, Position = position, Name = displayName,
+                Content = content, CreatedAt = DateTime.UtcNow
+            });
+            await db.SaveChangesAsync(ct);
+            await tx.CommitAsync(ct);
+            return true;
+        }
+        catch
+        {
+            await tx.RollbackAsync(CancellationToken.None);
+            db.ChangeTracker.Clear();
+            throw;
+        }
     }
 
     public async Task<FeedbackItem> CreateAsync(
@@ -176,7 +197,7 @@ public sealed class FeedbackService(AppDbContext db, FeedbackPhotoEncoder encode
 
     // One lock per account prevents retries and concurrent uploads from racing the final submit.
     private Task LockUserAsync(int userId, CancellationToken ct) =>
-        db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(8, {userId})", ct);
+        AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.FeedbackUser, userId, ct, executeOnRelationalTestProvider: true);
 
     private static GraphQLException Changed() => new(ErrorBuilder.New()
         .SetMessage("Обращение уже изменилось. Обновите его перед сохранением").SetCode("FEEDBACK_CHANGED").Build());

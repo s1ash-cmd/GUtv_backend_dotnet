@@ -8,9 +8,9 @@ namespace GUtv_backend_dotnet.GraphQL.Queries;
 public sealed class FeedbackQueries
 {
     [Authorize]
-    public Task<FeedbackPage> GetMyFeedbackPage(FeedbackService service, EquipmentService equipment,
+    public Task<FeedbackPage> GetMyFeedbackPage(FeedbackService service,
         IHttpContextAccessor http, CancellationToken ct, int? beforeId = null) =>
-        service.ListAsync(equipment.GetRequiredUserId(http.HttpContext?.User), beforeId, null, null, null, ct);
+        service.ListAsync(CurrentUserClaims.GetRequiredUserId(http.HttpContext?.User), beforeId, null, null, null, ct);
 
     [Authorize(Roles = ["Admin"])]
     public Task<FeedbackPage> GetAdminFeedbackPage(FeedbackService service, CancellationToken ct,
@@ -18,19 +18,19 @@ public sealed class FeedbackQueries
         service.ListAsync(null, beforeId, kind, status, search, ct);
 
     [Authorize]
-    public Task<FeedbackItem> GetMyFeedback(int id, FeedbackService service, EquipmentService equipment,
+    public Task<FeedbackItem> GetMyFeedback(int id, FeedbackService service,
         IHttpContextAccessor http, CancellationToken ct) =>
-        service.GetAsync(id, equipment.GetRequiredUserId(http.HttpContext?.User), ct);
+        service.GetAsync(id, CurrentUserClaims.GetRequiredUserId(http.HttpContext?.User), ct);
 
     [Authorize(Roles = ["Admin"])]
     public Task<FeedbackItem> GetAdminFeedback(int id, FeedbackService service, CancellationToken ct) =>
         service.GetAsync(id, null, ct);
 
     [Authorize]
-    public Task<string> GetFeedbackPhoto(int id, FeedbackService service, EquipmentService equipment,
+    public Task<string> GetFeedbackPhoto(int id, FeedbackService service,
         IHttpContextAccessor http, CancellationToken ct)
     {
         var user = http.HttpContext?.User;
-        return service.GetPhotoAsync(id, equipment.GetRequiredUserId(user), user?.IsInRole("Admin") == true, ct);
+        return service.GetPhotoAsync(id, CurrentUserClaims.GetRequiredUserId(user), CurrentUserClaims.IsAdmin(user), ct);
     }
 }

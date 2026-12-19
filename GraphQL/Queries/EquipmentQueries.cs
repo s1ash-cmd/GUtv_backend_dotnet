@@ -11,6 +11,9 @@ public class EquipmentQueries
     public Task<List<EqModel>> GetAllEquipmentModels(EquipmentService equipmentService) =>
         equipmentService.GetAllModelsAsync();
 
+    public Task<List<EqModel>> GetEquipmentModelSummaries(EquipmentService equipmentService) =>
+        equipmentService.GetAllModelSummariesAsync();
+
     public Task<EqModel> GetEquipmentModelById(int id, EquipmentService equipmentService) =>
         equipmentService.GetModelByIdAsync(id);
 
@@ -28,7 +31,7 @@ public class EquipmentQueries
         ClaimsPrincipal claimsPrincipal,
         EquipmentService equipmentService)
     {
-        var userId = equipmentService.GetRequiredUserId(claimsPrincipal);
+        var userId = CurrentUserClaims.GetRequiredUserId(claimsPrincipal);
         return equipmentService.GetAvailableToUserAsync(userId);
     }
 

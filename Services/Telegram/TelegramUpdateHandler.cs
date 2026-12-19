@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using GUtv_backend_dotnet.Models;
 using GUtv_backend_dotnet.Services.Telegram.Commands;
 using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using Telegram.Bot.Types.ReplyMarkups;
@@ -17,11 +18,15 @@ public class TelegramUpdateHandler
         int PromptMessageId,
         DateTimeOffset ExpiresAt);
 
+    private static readonly TimeSpan UnknownVideoCooldown = TimeSpan.FromSeconds(30);
+
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<TelegramUpdateHandler> _logger;
     private readonly Dictionary<string, Type> _commands;
     private readonly ConcurrentDictionary<long, PendingComment> _pendingComments = new();
+    private readonly ConcurrentDictionary<long, DateTimeOffset> _lastUnknownVideoAt = new();
     private readonly string? _unknownCommandVideo;
+    private volatile string? _cachedUnknownVideoFileId;
 
     public TelegramUpdateHandler(
         IServiceProvider serviceProvider,
@@ -56,7 +61,7 @@ public class TelegramUpdateHandler
         await UpdateUsername(chatId, username);
 
         var announcements = _serviceProvider.GetRequiredService<AnnouncementBotHandler>();
-        if (await announcements.HandleMessageAsync(botClient, message, cancellationToken))
+        if (await announcements.HandleMessageAsync(botClient, message, cancellationToken, IsMenuButtonOrCommand))
         {
             _pendingComments.TryRemove(chatId, out _);
             return;
@@ -65,7 +70,7 @@ public class TelegramUpdateHandler
         if (_pendingComments.TryGetValue(chatId, out var pendingComment))
         {
             if (pendingComment.ExpiresAt <= DateTimeOffset.UtcNow ||
-                messageText?.StartsWith('/') == true)
+                IsMenuButtonOrCommand(messageText))
             {
                 _pendingComments.TryRemove(chatId, out _);
             }
@@ -109,6 +114,15 @@ public class TelegramUpdateHandler
         }
 
         await SendUnknownCommandResponse(botClient, chatId, cancellationToken);
+    }
+
+    private bool IsMenuButtonOrCommand(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        if (text.StartsWith('/')) return true;
+        if (AnnouncementBotHandler.IsStartTrigger(text)) return true;
+        var key = text.Split(' ', StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        return (key is not null && _commands.ContainsKey(key)) || _commands.ContainsKey(text);
     }
 
     private static string DescribeForLog(Message message)
@@ -235,6 +249,10 @@ public class TelegramUpdateHandler
 
             await botClient.AnswerCallbackQuery(callbackQuery.Id, cancellationToken: cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Telegram callback handling failed");
@@ -253,7 +271,12 @@ public class TelegramUpdateHandler
     {
         const string caption = "🤔 <b>Неизвестная команда</b>\n\nДля вызова меню используйте /start";
 
-        if (string.IsNullOrWhiteSpace(_unknownCommandVideo))
+        var now = DateTimeOffset.UtcNow;
+        var canSendVideo = !string.IsNullOrWhiteSpace(_unknownCommandVideo) &&
+            (!_lastUnknownVideoAt.TryGetValue(chatId, out var lastSentAt) ||
+             now - lastSentAt >= UnknownVideoCooldown);
+
+        if (!canSendVideo)
         {
             await botClient.SendMessage(
                 chatId: chatId,
@@ -263,32 +286,67 @@ public class TelegramUpdateHandler
             return;
         }
 
+        _lastUnknownVideoAt[chatId] = now;
+        if (_lastUnknownVideoAt.Count > 1000)
+        {
+            foreach (var stale in _lastUnknownVideoAt.Where(entry => now - entry.Value >= UnknownVideoCooldown))
+                _lastUnknownVideoAt.TryRemove(stale);
+        }
+
         try
         {
+            var cachedFileId = _cachedUnknownVideoFileId;
+            if (!string.IsNullOrWhiteSpace(cachedFileId))
+            {
+                try
+                {
+                    await botClient.SendVideo(
+                        chatId: chatId,
+                        video: InputFile.FromFileId(cachedFileId),
+                        caption: caption,
+                        parseMode: ParseMode.Html,
+                        supportsStreaming: true,
+                        cancellationToken: cancellationToken);
+                    return;
+                }
+                catch (ApiRequestException ex) when (ex.ErrorCode == 400)
+                {
+                    _cachedUnknownVideoFileId = null;
+                }
+            }
+
             if (File.Exists(_unknownCommandVideo))
             {
                 await using var video = File.OpenRead(_unknownCommandVideo);
-                await botClient.SendVideo(
+                var sent = await botClient.SendVideo(
                     chatId: chatId,
                     video: InputFile.FromStream(video, System.IO.Path.GetFileName(_unknownCommandVideo)),
                     caption: caption,
                     parseMode: ParseMode.Html,
                     supportsStreaming: true,
                     cancellationToken: cancellationToken);
+                if (!string.IsNullOrWhiteSpace(sent.Video?.FileId))
+                    _cachedUnknownVideoFileId = sent.Video.FileId;
                 return;
             }
 
             InputFile inputFile = Uri.TryCreate(_unknownCommandVideo, UriKind.Absolute, out var videoUri)
                 ? InputFile.FromUri(videoUri)
-                : InputFile.FromFileId(_unknownCommandVideo);
+                : InputFile.FromFileId(_unknownCommandVideo!);
 
-            await botClient.SendVideo(
+            var sentRemote = await botClient.SendVideo(
                 chatId: chatId,
                 video: inputFile,
                 caption: caption,
                 parseMode: ParseMode.Html,
                 supportsStreaming: true,
                 cancellationToken: cancellationToken);
+            if (!string.IsNullOrWhiteSpace(sentRemote.Video?.FileId))
+                _cachedUnknownVideoFileId = sentRemote.Video.FileId;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {
@@ -344,6 +402,10 @@ public class TelegramUpdateHandler
                 cancellationToken: cancellationToken);
             return;
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Telegram booking comment handling failed");
@@ -392,6 +454,10 @@ public class TelegramUpdateHandler
                 : (ICommand)ActivatorUtilities.CreateInstance(scope.ServiceProvider, commandType);
 
             await command.ExecuteAsync(botClient, message, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

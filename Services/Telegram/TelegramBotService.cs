@@ -36,7 +36,7 @@ public class TelegramBotService(
     {
         var receiverOptions = new ReceiverOptions
         {
-            AllowedUpdates = Array.Empty<UpdateType>()
+            AllowedUpdates = [UpdateType.Message, UpdateType.CallbackQuery]
         };
 
         while (!stoppingToken.IsCancellationRequested)
@@ -90,6 +90,10 @@ public class TelegramBotService(
             using var scope = serviceProvider.CreateScope();
             var handler = scope.ServiceProvider.GetRequiredService<TelegramUpdateHandler>();
             await handler.HandleUpdateAsync(client, update, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

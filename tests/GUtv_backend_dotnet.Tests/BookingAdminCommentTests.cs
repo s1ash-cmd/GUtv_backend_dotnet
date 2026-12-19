@@ -76,11 +76,10 @@ public class BookingAdminCommentTests
                     [new Claim(ClaimTypes.NameIdentifier, "2"), new Claim(ClaimTypes.Role, "Admin")], "Bearer"))
             }
         };
-        var equipment = scope.ServiceProvider.GetRequiredService<EquipmentService>();
         if (reject)
-            await mutations.RejectBooking(1, 1, comment, accessor, equipment, userService, bookings);
+            await mutations.RejectBooking(1, 1, comment, accessor, userService, bookings);
         else
-            await mutations.ApproveBooking(1, 1, comment, accessor, equipment, userService, bookings);
+            await mutations.ApproveBooking(1, 1, comment, accessor, userService, bookings);
 
         db.ChangeTracker.Clear();
         var persisted = await db.Bookings.SingleAsync();

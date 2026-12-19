@@ -11,7 +11,14 @@ internal static class EquipmentAvailability
         DateTime start,
         DateTime end,
         int? excludedBookingId = null) =>
-        items.Where(item => item.EqModelId == modelId && item.Operable && item.ArchivedAt == null)
+        ForPeriod(items, start, end, excludedBookingId).Where(item => item.EqModelId == modelId);
+
+    public static IQueryable<EqItem> ForPeriod(
+        IQueryable<EqItem> items,
+        DateTime start,
+        DateTime end,
+        int? excludedBookingId) =>
+        items.Where(item => item.Operable && item.ArchivedAt == null)
             .Where(item => !item.BookingItems.Any(bookingItem =>
                 (!excludedBookingId.HasValue || bookingItem.BookingId != excludedBookingId.Value) &&
                 (bookingItem.Booking.Status == BookingStatus.Pending ||

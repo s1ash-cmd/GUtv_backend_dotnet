@@ -10,18 +10,121 @@ public class CartService(AppDbContext db, BookingService bookingService)
     // Returned when an operation would discard what the cart holds. The client asks the
     // user and repeats the call with replaceCart: true.
     public const string ReplaceRequiredCode = "CART_REPLACE_REQUIRED";
+    public const string BookingChangedCode = "BOOKING_CHANGED";
 
-    public Task<Cart> GetOrCreateCartAsync(int userId) =>
-        WithCartLockAsync(userId, () => GetOrCreateCartCoreAsync(userId));
+    public async Task<Cart> GetOrCreateCartAsync(int userId)
+    {
+        var existing = await db.Carts
+            .AsNoTracking()
+            .Include(c => c.Items)
+            .ThenInclude(i => i.EqModel)
+            .FirstOrDefaultAsync(c => c.UserId == userId);
+        if (existing is not null)
+            return existing;
 
-    public Task<Cart> SetCartDetailsAsync(int userId, UpdateCartDetailsInput input) =>
-        WithCartLockAsync(userId, () => SetCartDetailsCoreAsync(userId, input));
+        return await WithCartLockAsync(userId, () => GetOrCreateCartCoreAsync(userId));
+    }
 
-    public Task<Cart> AddCartItemAsync(int userId, int eqModelId, int? selectedItemId = null) =>
-        WithCartLockAsync(userId, () => AddCartItemCoreAsync(userId, eqModelId, selectedItemId));
+    public Task<Cart> SetCartDetailsAsync(
+        int userId,
+        UpdateCartDetailsInput input,
+        Optional<int?> expectedEditingBookingId = default,
+        Optional<int?> expectedEditingRevision = default,
+        int? expectedCartRevision = null) =>
+        WithCartLockAsync(userId, () =>
+            SetCartDetailsCoreAsync(
+                userId, input, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision));
 
-    public Task<Cart> SetCartItemSelectionAsync(int userId, int eqModelId, int[] selectedItemIds) =>
-        WithCartLockAsync(userId, () => SetCartItemSelectionCoreAsync(userId, eqModelId, selectedItemIds));
+    public Task<Cart> AddCartItemAsync(
+        int userId,
+        int eqModelId,
+        int? selectedItemId = null,
+        Optional<int?> expectedEditingBookingId = default,
+        Optional<int?> expectedEditingRevision = default,
+        int? expectedCartRevision = null) =>
+        WithCartLockAsync(userId, () =>
+            AddCartItemCoreAsync(
+                userId, eqModelId, selectedItemId, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision));
+
+    public Task<Cart> SetCartItemSelectionAsync(
+        int userId,
+        int eqModelId,
+        int[] selectedItemIds,
+        Optional<int?> expectedEditingBookingId = default,
+        Optional<int?> expectedEditingRevision = default,
+        int? expectedCartRevision = null) =>
+        WithCartLockAsync(userId, () =>
+            SetCartItemSelectionCoreAsync(
+                userId, eqModelId, selectedItemIds, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision));
+
+    public async Task<List<CartModelEquipmentOptions>> GetEquipmentOptionsBatchAsync(
+        int userId, int[] eqModelIds, DateTime? start, DateTime? end)
+    {
+        if (start.HasValue != end.HasValue || (start.HasValue && start >= end))
+            throw new GraphQLException("Укажите корректный период бронирования");
+
+        var modelIds = eqModelIds.Where(id => id > 0).Distinct().ToArray();
+        if (modelIds.Length == 0)
+            return [];
+
+        var cart = await db.Carts.AsNoTracking()
+            .Where(c => c.UserId == userId)
+            .Select(c => new
+            {
+                c.EditingBookingId,
+                Items = c.Items
+                    .Where(item => modelIds.Contains(item.EqModelId))
+                    .Select(item => new { item.EqModelId, item.SelectedItemIds })
+                    .ToList()
+            })
+            .FirstOrDefaultAsync();
+
+        var excludedBookingId = cart?.EditingBookingId;
+        var selectedInCart = cart?.Items
+            .SelectMany(item => item.SelectedItemIds)
+            .Distinct()
+            .ToArray() ?? [];
+
+        var items = await db.EqItems.AsNoTracking()
+            .Where(item => modelIds.Contains(item.EqModelId) &&
+                           (item.ArchivedAt == null || selectedInCart.Contains(item.Id)))
+            .OrderBy(item => item.ArchivedAt != null)
+            .ThenBy(item => item.InventoryNumber)
+            .ThenBy(item => item.Id)
+            .Select(item => new
+            {
+                item.Id,
+                item.EqModelId,
+                item.InventoryNumber,
+                item.Operable,
+                Archived = item.ArchivedAt != null
+            })
+            .ToListAsync();
+
+        HashSet<int>? availableIds = start.HasValue
+            ? (await EquipmentAvailability.ForPeriod(db.EqItems, start.Value, end!.Value, excludedBookingId)
+                .Where(item => modelIds.Contains(item.EqModelId))
+                .Select(item => item.Id)
+                .ToListAsync()).ToHashSet()
+            : null;
+
+        var byModel = items
+            .GroupBy(item => item.EqModelId)
+            .ToDictionary(
+                group => group.Key,
+                group => group.Select(item => new CartEquipmentOption(
+                    item.Id,
+                    item.InventoryNumber,
+                    item.Operable,
+                    item.Archived ? false : (availableIds is null ? null : availableIds.Contains(item.Id)),
+                    item.Archived)).ToList());
+
+        return modelIds
+            .Select(modelId => new CartModelEquipmentOptions(
+                modelId,
+                byModel.GetValueOrDefault(modelId) ?? []))
+            .ToList();
+    }
 
     public async Task<List<CartEquipmentOption>> GetEquipmentOptionsAsync(
         int userId, int eqModelId, DateTime? start, DateTime? end)
@@ -29,46 +132,105 @@ public class CartService(AppDbContext db, BookingService bookingService)
         if (start.HasValue != end.HasValue || (start.HasValue && start >= end))
             throw new GraphQLException("Укажите корректный период бронирования");
 
-        var cart = await db.Carts.AsNoTracking().FirstOrDefaultAsync(c => c.UserId == userId);
+        var cart = await db.Carts.AsNoTracking()
+            .Where(c => c.UserId == userId)
+            .Select(c => new
+            {
+                c.EditingBookingId,
+                SelectedIds = c.Items
+                    .Where(item => item.EqModelId == eqModelId)
+                    .Select(item => item.SelectedItemIds)
+                    .FirstOrDefault()
+            })
+            .FirstOrDefaultAsync();
         // Editing may reuse its own assignments. The edit target is set only after checking access.
         var excludedBookingId = cart?.EditingBookingId;
+        var selectedInCart = cart?.SelectedIds ?? [];
         var options = await db.EqItems.AsNoTracking()
-            .Where(item => item.EqModelId == eqModelId && item.ArchivedAt == null)
-            .OrderBy(item => item.InventoryNumber).ThenBy(item => item.Id)
-            .Select(item => new { item.Id, item.InventoryNumber, item.Operable }).ToListAsync();
+            .Where(item => item.EqModelId == eqModelId &&
+                           (item.ArchivedAt == null || selectedInCart.Contains(item.Id)))
+            .OrderBy(item => item.ArchivedAt != null)
+            .ThenBy(item => item.InventoryNumber)
+            .ThenBy(item => item.Id)
+            .Select(item => new { item.Id, item.InventoryNumber, item.Operable, Archived = item.ArchivedAt != null })
+            .ToListAsync();
         var availableIds = start.HasValue
             ? await EquipmentAvailability.ForModel(db.EqItems, eqModelId, start.Value, end!.Value, excludedBookingId)
                 .Select(item => item.Id).ToListAsync()
             : null;
-        return options.Select(item => new CartEquipmentOption(item.Id, item.InventoryNumber, item.Operable,
-            availableIds is null ? null : availableIds.Contains(item.Id))).ToList();
+        return options.Select(item => new CartEquipmentOption(
+            item.Id,
+            item.InventoryNumber,
+            item.Operable,
+            item.Archived ? false : (availableIds is null ? null : availableIds.Contains(item.Id)),
+            item.Archived)).ToList();
     }
 
-    public Task<Cart> UpdateCartItemQuantityAsync(int userId, int eqModelId, int quantity) =>
-        WithCartLockAsync(userId, () => UpdateCartItemQuantityCoreAsync(userId, eqModelId, quantity));
+    public Task<Cart> UpdateCartItemQuantityAsync(
+        int userId,
+        int eqModelId,
+        int quantity,
+        Optional<int?> expectedEditingBookingId = default,
+        Optional<int?> expectedEditingRevision = default,
+        int? expectedCartRevision = null) =>
+        WithCartLockAsync(userId, () =>
+            UpdateCartItemQuantityCoreAsync(
+                userId, eqModelId, quantity, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision));
 
-    public Task<Cart> RemoveCartItemAsync(int userId, int eqModelId) =>
-        WithCartLockAsync(userId, () => RemoveCartItemCoreAsync(userId, eqModelId));
+    public Task<Cart> RemoveCartItemAsync(
+        int userId,
+        int eqModelId,
+        Optional<int?> expectedEditingBookingId = default,
+        Optional<int?> expectedEditingRevision = default,
+        int? expectedCartRevision = null) =>
+        WithCartLockAsync(userId, () =>
+            RemoveCartItemCoreAsync(
+                userId, eqModelId, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision));
 
-    public Task<bool> ClearCartAsync(int userId) =>
-        WithCartLockAsync(userId, () => ClearCartCoreAsync(userId));
+    public Task<bool> ClearCartAsync(
+        int userId,
+        Optional<int?> expectedEditingBookingId = default,
+        Optional<int?> expectedEditingRevision = default,
+        int? expectedCartRevision = null) =>
+        WithCartLockAsync(userId, () =>
+            ClearCartCoreAsync(userId, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision));
 
-    public Task<Cart> AddBookingItemsToCartAsync(int userId, int bookingId, bool replaceCart = false) =>
-        WithCartLockAsync(userId, () => AddBookingItemsToCartCoreAsync(userId, bookingId, replaceCart));
+    public Task<Cart> AddBookingItemsToCartAsync(
+        int userId,
+        int bookingId,
+        bool replaceCart = false,
+        int? expectedCartRevision = null) =>
+        WithCartLockAsync(userId, () =>
+            AddBookingItemsToCartCoreAsync(userId, bookingId, replaceCart, expectedCartRevision));
 
-    public Task<Cart> PrepareBookingEditAsync(int userId, int bookingId, bool isAdmin, bool replaceCart = false) =>
-        WithCartLockAsync(userId, () => PrepareBookingEditCoreAsync(userId, bookingId, isAdmin, replaceCart));
+    public Task<Cart> PrepareBookingEditAsync(
+        int userId,
+        int bookingId,
+        bool isAdmin,
+        bool replaceCart = false,
+        int? expectedCartRevision = null) =>
+        WithCartLockAsync(userId, () =>
+            PrepareBookingEditCoreAsync(userId, bookingId, isAdmin, replaceCart, expectedCartRevision));
 
-    public async Task<Booking> CreateBookingFromCartAsync(int userId)
+    public async Task<Booking> CreateBookingFromCartAsync(
+        int userId,
+        int? expectedCartRevision = null)
     {
-        var booking = await WithCartLockAsync(userId, () => CreateBookingFromCartCoreAsync(userId));
+        var booking = await WithCartLockAsync(userId, () =>
+            CreateBookingFromCartCoreAsync(userId, expectedCartRevision));
         await bookingService.NotifyBookingCreatedAsync(booking);
         return booking;
     }
 
-    public async Task<Booking> UpdateBookingFromCartAsync(int userId, int bookingId, bool isAdmin)
+    public async Task<Booking> UpdateBookingFromCartAsync(
+        int userId,
+        int bookingId,
+        bool isAdmin,
+        int? expectedRevision = null,
+        int? expectedCartRevision = null)
     {
-        var booking = await WithCartLockAsync(userId, () => UpdateBookingFromCartCoreAsync(userId, bookingId, isAdmin));
+        var booking = await WithCartLockAsync(userId, () =>
+            UpdateBookingFromCartCoreAsync(userId, bookingId, isAdmin, expectedRevision, expectedCartRevision));
         await bookingService.NotifyBookingUpdatedAsync(booking, userId);
         return booking;
     }
@@ -78,7 +240,7 @@ public class CartService(AppDbContext db, BookingService bookingService)
         await using var transaction = await db.Database.BeginTransactionAsync();
         // Lock by user, even when their cart does not exist yet. This works across backend instances.
         // Lock order is cart -> booking -> equipment; booking operations never acquire cart locks.
-        await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(3, {userId})");
+        await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.Cart, userId, executeOnRelationalTestProvider: true);
 
         // A GraphQL mutation may reuse this context for several root fields. Reload cart state
         // after taking the lock instead of retaining an earlier field's tracked snapshot.
@@ -114,16 +276,18 @@ public class CartService(AppDbContext db, BookingService bookingService)
         cart = new Cart { UserId = userId, UpdatedAt = DateTime.UtcNow };
         db.Carts.Add(cart);
         await db.SaveChangesAsync();
-
-        return await db.Carts
-            .Include(c => c.Items)
-            .ThenInclude(i => i.EqModel)
-            .FirstAsync(c => c.Id == cart.Id);
+        return cart;
     }
 
-    private async Task<Cart> SetCartDetailsCoreAsync(int userId, UpdateCartDetailsInput input)
+    private async Task<Cart> SetCartDetailsCoreAsync(
+        int userId,
+        UpdateCartDetailsInput input,
+        Optional<int?> expectedEditingBookingId,
+        Optional<int?> expectedEditingRevision,
+        int? expectedCartRevision)
     {
         var cart = await GetCartTrackedAsync(userId);
+        EnsureCartEditContext(cart, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision);
 
         // An omitted field keeps its value; an explicit null clears it.
         var startTime = input.StartTime.HasValue ? input.StartTime.Value : cart.StartTime;
@@ -137,22 +301,31 @@ public class CartService(AppDbContext db, BookingService bookingService)
             cart.Comment = string.IsNullOrWhiteSpace(input.Comment.Value) ? null : input.Comment.Value;
         cart.StartTime = startTime;
         cart.EndTime = endTime;
+        cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
 
         await db.SaveChangesAsync();
-        return await GetOrCreateCartCoreAsync(userId);
+        return cart;
     }
 
     // The quantity of a cart position always equals the number of selected units.
-    private async Task<Cart> AddCartItemCoreAsync(int userId, int eqModelId, int? selectedItemId)
+    private async Task<Cart> AddCartItemCoreAsync(
+        int userId,
+        int eqModelId,
+        int? selectedItemId,
+        Optional<int?> expectedEditingBookingId,
+        Optional<int?> expectedEditingRevision,
+        int? expectedCartRevision)
     {
         var cart = await GetCartTrackedAsync(userId);
+        EnsureCartEditContext(cart, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision);
         var eqModel = await db.EqModels.FindAsync(eqModelId)
             ?? throw new GraphQLException("Модель оборудования не найдена");
 
-        var item = await db.CartItems.FirstOrDefaultAsync(i => i.CartId == cart.Id && i.EqModelId == eqModelId);
-        var selectedIds = (item?.SelectedItemIds ?? []).Concat(selectedItemId.HasValue ? [selectedItemId.Value] : Array.Empty<int>()).ToArray();
-        await ValidateSelectionAsync(eqModelId, selectedIds.Length, selectedIds);
+        var item = cart.Items.FirstOrDefault(i => i.EqModelId == eqModelId);
+        var existingIds = item?.SelectedItemIds ?? [];
+        var selectedIds = existingIds.Concat(selectedItemId.HasValue ? [selectedItemId.Value] : Array.Empty<int>()).ToArray();
+        await ValidateSelectionAsync(eqModelId, selectedIds.Length, selectedIds, existingIds);
         if (item == null)
         {
             item = new CartItem
@@ -170,16 +343,25 @@ public class CartService(AppDbContext db, BookingService bookingService)
             item.SelectedItemIds = selectedIds;
         }
 
+        cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
         return await GetOrCreateCartCoreAsync(userId);
     }
 
-    private async Task<Cart> SetCartItemSelectionCoreAsync(int userId, int eqModelId, int[] selectedItemIds)
+    private async Task<Cart> SetCartItemSelectionCoreAsync(
+        int userId,
+        int eqModelId,
+        int[] selectedItemIds,
+        Optional<int?> expectedEditingBookingId,
+        Optional<int?> expectedEditingRevision,
+        int? expectedCartRevision)
     {
         var cart = await GetCartTrackedAsync(userId);
+        EnsureCartEditContext(cart, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision);
         var item = cart.Items.FirstOrDefault(item => item.EqModelId == eqModelId);
-        await ValidateSelectionAsync(eqModelId, selectedItemIds.Length, selectedItemIds);
+        var existingIds = item?.SelectedItemIds ?? [];
+        await ValidateSelectionAsync(eqModelId, selectedItemIds.Length, selectedItemIds, existingIds);
         if (item is null)
         {
             if (selectedItemIds.Length == 0)
@@ -189,34 +371,55 @@ public class CartService(AppDbContext db, BookingService bookingService)
         }
         item.Quantity = selectedItemIds.Length;
         item.SelectedItemIds = selectedItemIds.ToArray();
+        cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
         return await GetOrCreateCartCoreAsync(userId);
     }
 
-    private async Task ValidateSelectionAsync(int eqModelId, int quantity, int[] selectedIds)
+    private async Task ValidateSelectionAsync(
+        int eqModelId, int quantity, int[] selectedIds, int[]? existingSelectedIds = null)
     {
         if (selectedIds.Length > quantity || selectedIds.Any(id => id <= 0) || selectedIds.Distinct().Count() != selectedIds.Length)
             throw new GraphQLException("Выберите разные инвентарные номера, не больше указанного количества оборудования");
         if (selectedIds.Length == 0) return;
+
+        // Already-selected unavailable items (from repeating/editing an older booking) may remain
+        // while the user unchecks other unavailable items or picks a replacement; checkout still rejects them.
+        var existingSet = existingSelectedIds is { Length: > 0 } ? existingSelectedIds.ToHashSet() : null;
+        var newlyAddedIds = existingSet is null
+            ? selectedIds
+            : selectedIds.Where(id => !existingSet.Contains(id)).ToArray();
+        if (newlyAddedIds.Length == 0) return;
+
         var items = await db.EqItems.AsNoTracking()
             .Where(item => item.EqModelId == eqModelId && item.ArchivedAt == null &&
-                           selectedIds.Contains(item.Id)).ToListAsync();
-        if (items.Count != selectedIds.Length)
+                           newlyAddedIds.Contains(item.Id)).ToListAsync();
+        if (items.Count != newlyAddedIds.Length)
             throw new GraphQLException("Выбранный экземпляр не найден или не относится к этой модели");
         var faulty = items.FirstOrDefault(item => !item.Operable);
         if (faulty is not null)
             throw new GraphQLException($"Экземпляр {faulty.InventoryNumber} неисправен");
     }
 
-    private async Task<Cart> UpdateCartItemQuantityCoreAsync(int userId, int eqModelId, int quantity)
+    private async Task<Cart> UpdateCartItemQuantityCoreAsync(
+        int userId,
+        int eqModelId,
+        int quantity,
+        Optional<int?> expectedEditingBookingId,
+        Optional<int?> expectedEditingRevision,
+        int? expectedCartRevision)
     {
         var cart = await GetCartTrackedAsync(userId);
-        var item = await db.CartItems.FirstOrDefaultAsync(i => i.CartId == cart.Id && i.EqModelId == eqModelId)
+        EnsureCartEditContext(cart, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision);
+        var item = cart.Items.FirstOrDefault(i => i.EqModelId == eqModelId)
             ?? throw new GraphQLException("Позиция корзины не найдена");
 
         if (quantity <= 0)
+        {
             db.CartItems.Remove(item);
+            cart.Items.Remove(item);
+        }
         else
         {
             if (quantity != item.SelectedItemIds.Length)
@@ -224,43 +427,72 @@ public class CartService(AppDbContext db, BookingService bookingService)
             item.Quantity = item.SelectedItemIds.Length;
         }
 
+        cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
-        return await GetOrCreateCartCoreAsync(userId);
+        return cart;
     }
 
-    private async Task<Cart> RemoveCartItemCoreAsync(int userId, int eqModelId)
+    private async Task<Cart> RemoveCartItemCoreAsync(
+        int userId,
+        int eqModelId,
+        Optional<int?> expectedEditingBookingId,
+        Optional<int?> expectedEditingRevision,
+        int? expectedCartRevision)
     {
         var cart = await GetCartTrackedAsync(userId);
-        var item = await db.CartItems.FirstOrDefaultAsync(i => i.CartId == cart.Id && i.EqModelId == eqModelId)
+        EnsureCartEditContext(cart, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision);
+        var item = cart.Items.FirstOrDefault(i => i.EqModelId == eqModelId)
             ?? throw new GraphQLException("Позиция корзины не найдена");
 
         db.CartItems.Remove(item);
+        cart.Items.Remove(item);
+        cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
-        return await GetOrCreateCartCoreAsync(userId);
+        return cart;
     }
 
-    private async Task<bool> ClearCartCoreAsync(int userId)
+    private async Task<bool> ClearCartCoreAsync(
+        int userId,
+        Optional<int?> expectedEditingBookingId,
+        Optional<int?> expectedEditingRevision,
+        int? expectedCartRevision)
     {
         var cart = await GetCartTrackedAsync(userId);
+        EnsureCartEditContext(cart, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision);
+        await ClearCartEntityAsync(cart);
+        return true;
+    }
 
-        db.CartItems.RemoveRange(db.CartItems.Where(i => i.CartId == cart.Id));
+    private async Task ClearCartEntityAsync(Cart cart)
+    {
+        db.CartItems.RemoveRange(cart.Items);
+        cart.Items.Clear();
         cart.Reason = "";
         cart.StartTime = null;
         cart.EndTime = null;
         cart.Comment = null;
         cart.EditingBookingId = null;
+        cart.EditingBookingRevision = null;
+        cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
 
         await db.SaveChangesAsync();
-        return true;
     }
 
-    private async Task<Cart> AddBookingItemsToCartCoreAsync(int userId, int bookingId, bool replaceCart)
+    private async Task<Cart> AddBookingItemsToCartCoreAsync(
+        int userId,
+        int bookingId,
+        bool replaceCart,
+        int? expectedCartRevision)
     {
         var booking = await GetOwnedBookingAsync(userId, bookingId);
         var cart = await GetCartTrackedAsync(userId);
+
+        // Consent to replace is bound to the cart snapshot the user actually confirmed.
+        if (replaceCart && expectedCartRevision.HasValue && cart.Revision != expectedCartRevision.Value)
+            throw ReplaceRequired(DescribeChangedCartForReplacement(cart, bookingId, isEditAction: false));
 
         // Items are normally added to what the cart holds. An edit in progress is a different
         // booking's draft, and it is only dropped when the user agreed to that.
@@ -304,13 +536,22 @@ public class CartService(AppDbContext db, BookingService bookingService)
         }
 
         cart.EditingBookingId = null;
+        cart.EditingBookingRevision = null;
+        cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
         return await GetOrCreateCartCoreAsync(userId);
     }
 
-    private async Task<Cart> PrepareBookingEditCoreAsync(int userId, int bookingId, bool isAdmin, bool replaceCart)
+    private async Task<Cart> PrepareBookingEditCoreAsync(
+        int userId,
+        int bookingId,
+        bool isAdmin,
+        bool replaceCart,
+        int? expectedCartRevision)
     {
+        // Lock booking after cart (cart -> booking -> equipment) so DeleteBooking cannot race this read.
+        await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.Booking, bookingId, executeOnRelationalTestProvider: true);
         var booking = await GetBookingForCartAsync(
             userId,
             bookingId,
@@ -318,11 +559,23 @@ public class CartService(AppDbContext db, BookingService bookingService)
             allowAdmin: isAdmin);
         var cart = await GetCartTrackedAsync(userId);
 
+        // Even when replaceCart is true, verify that the cart snapshot the user agreed to
+        // overwrite has not been replaced by another tab in the meantime.
+        if (replaceCart && expectedCartRevision.HasValue && cart.Revision != expectedCartRevision.Value)
+            throw ReplaceRequired(DescribeChangedCartForReplacement(cart, bookingId, isEditAction: true));
+
         if (!replaceCart)
         {
-            // Opening the same booking again continues the edit instead of restarting it.
+            // Continue an edit only when the draft is still based on the current booking revision.
             if (cart.EditingBookingId == bookingId)
-                return await GetOrCreateCartCoreAsync(userId);
+            {
+                if (cart.EditingBookingRevision == booking.Revision)
+                    return await GetOrCreateCartCoreAsync(userId);
+
+                throw ReplaceRequired(
+                    $"Бронирование #{bookingId} изменилось с момента начала редактирования. " +
+                    "Загрузить актуальную версию? Несохранённые изменения в черновике будут заменены.");
+            }
             if (cart.EditingBookingId.HasValue)
                 throw ReplaceRequired(
                     $"Сейчас в корзине изменение бронирования #{cart.EditingBookingId}. " +
@@ -349,15 +602,21 @@ public class CartService(AppDbContext db, BookingService bookingService)
         cart.EndTime = booking.EndTime;
         cart.Comment = booking.Comment;
         cart.EditingBookingId = booking.Id;
+        cart.EditingBookingRevision = booking.Revision;
+        cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
 
         await db.SaveChangesAsync();
         return await GetOrCreateCartCoreAsync(userId);
     }
 
-    private async Task<Booking> CreateBookingFromCartCoreAsync(int userId)
+    private async Task<Booking> CreateBookingFromCartCoreAsync(int userId, int? expectedCartRevision)
     {
-        var cart = await GetOrCreateCartCoreAsync(userId);
+        var cart = await GetCartTrackedAsync(userId);
+        if (expectedCartRevision.HasValue && cart.Revision != expectedCartRevision.Value)
+            throw BookingChanged(
+                "Состав или параметры корзины изменились в другой вкладке. Обновите страницу перед оформлением.");
+
         if (cart.EditingBookingId.HasValue)
             throw new GraphQLException("Корзина находится в режиме редактирования бронирования");
 
@@ -378,13 +637,22 @@ public class CartService(AppDbContext db, BookingService bookingService)
             cart.Items.Select(i => new CreateBookingEquipmentInput(i.EqModelId, i.Quantity, i.SelectedItemIds)).ToList());
 
         var booking = await bookingService.CreateBookingInTransactionAsync(input, userId);
-        await ClearCartCoreAsync(userId);
+        await ClearCartEntityAsync(cart);
         return booking;
     }
 
-    private async Task<Booking> UpdateBookingFromCartCoreAsync(int userId, int bookingId, bool isAdmin)
+    private async Task<Booking> UpdateBookingFromCartCoreAsync(
+        int userId,
+        int bookingId,
+        bool isAdmin,
+        int? expectedRevision,
+        int? expectedCartRevision)
     {
-        var cart = await GetOrCreateCartCoreAsync(userId);
+        var cart = await GetCartTrackedAsync(userId);
+        if (expectedCartRevision.HasValue && cart.Revision != expectedCartRevision.Value)
+            throw BookingChanged(
+                "Состав или параметры корзины изменились в другой вкладке. Обновите страницу перед сохранением.");
+
         if (cart.EditingBookingId != bookingId)
             throw new GraphQLException("Корзина не подготовлена для изменения этого бронирования");
 
@@ -404,10 +672,70 @@ public class CartService(AppDbContext db, BookingService bookingService)
             cart.Comment,
             cart.Items.Select(i => new CreateBookingEquipmentInput(i.EqModelId, i.Quantity, i.SelectedItemIds)).ToList());
 
-        var booking = await bookingService.UpdateBookingInTransactionAsync(bookingId, input, userId, isAdmin);
-        await ClearCartCoreAsync(userId);
+        // Require an exact match across: client expectedRevision (if sent), cart draft revision,
+        // and the live booking revision in the database. Legacy drafts with NULL revision cannot
+        // silently overwrite a booking without explicitly reloading its current state.
+        if (!cart.EditingBookingRevision.HasValue)
+            throw BookingChanged(
+                "Исходная версия редактируемого бронирования неизвестна. Загрузите актуальную версию бронирования, чтобы не перезаписать изменения.");
+
+        if (expectedRevision.HasValue && expectedRevision.Value != cart.EditingBookingRevision.Value)
+            throw BookingChanged(
+                "Черновик редактирования изменился в другой вкладке. Обновите страницу или загрузите актуальную версию бронирования.");
+
+        var booking = await bookingService.UpdateBookingInTransactionAsync(
+            bookingId, input, userId, isAdmin, cart.EditingBookingRevision.Value);
+        await ClearCartEntityAsync(cart);
         return booking;
     }
+
+    private static string DescribeChangedCartForReplacement(Cart cart, int targetBookingId, bool isEditAction)
+    {
+        if (cart.EditingBookingId.HasValue && cart.EditingBookingId.Value != targetBookingId)
+            return $"Состояние корзины изменилось в другой вкладке: сейчас в ней черновик изменения бронирования #{cart.EditingBookingId}. Подтвердите, что готовы потерять эти несохранённые изменения.";
+
+        if (cart.EditingBookingId == targetBookingId)
+            return isEditAction
+                ? $"Черновик бронирования #{targetBookingId} изменился в другой вкладке. Подтвердите загрузку актуальной версии с заменой текущих изменений."
+                : $"Сейчас в корзине изменение бронирования #{targetBookingId}. Подтвердите, что готовы потерять несохранённые изменения.";
+
+        var totalUnits = cart.Items.Sum(item => item.SelectedItemIds.Length > 0 ? item.SelectedItemIds.Length : item.Quantity);
+        if (totalUnits > 0)
+            return $"Состояние корзины изменилось в другой вкладке: сейчас в ней есть оборудование ({totalUnits} ед.). Подтвердите замену текущего содержимого корзины.";
+
+        return "Состояние корзины изменилось в другой вкладке. Подтвердите действие ещё раз.";
+    }
+
+    private static void EnsureCartEditContext(
+        Cart cart,
+        Optional<int?> expectedEditingBookingId,
+        Optional<int?> expectedEditingRevision,
+        int? expectedCartRevision)
+    {
+        if (expectedCartRevision.HasValue && cart.Revision != expectedCartRevision.Value)
+            throw BookingChanged(
+                "Состав или параметры корзины изменились в другой вкладке. Обновите страницу перед продолжением.");
+
+        // An omitted Optional preserves compatibility with older clients; an explicit null
+        // means the caller expects normal cart mode (EditingBookingId == null) or unknown revision.
+        if (expectedEditingBookingId.HasValue && cart.EditingBookingId != expectedEditingBookingId.Value)
+            throw BookingChanged(
+                "Режим корзины изменился в другой вкладке. Обновите страницу перед продолжением.");
+
+        if (expectedEditingRevision.HasValue && cart.EditingBookingRevision != expectedEditingRevision.Value)
+            throw BookingChanged(
+                "Черновик бронирования был обновлён в другой вкладке. Обновите страницу перед сохранением.");
+
+        if (expectedEditingBookingId.HasValue &&
+            expectedEditingBookingId.Value.HasValue &&
+            !expectedEditingRevision.HasValue &&
+            cart.EditingBookingRevision.HasValue)
+            throw BookingChanged(
+                "Черновик бронирования был обновлён в другой вкладке. Обновите страницу перед сохранением.");
+    }
+
+    private static GraphQLException BookingChanged(string message) =>
+        new(ErrorBuilder.New().SetMessage(message).SetCode(BookingChangedCode).Build());
 
     private static GraphQLException ReplaceRequired(string message) =>
         new(ErrorBuilder.New().SetMessage(message).SetCode(ReplaceRequiredCode).Build());
@@ -436,7 +764,7 @@ public class CartService(AppDbContext db, BookingService bookingService)
         if (booking.BookingItems.Count == 0)
             throw new GraphQLException("В бронировании нет оборудования");
 
-        if (requireEditable && !allowAdmin && booking.Status is not (BookingStatus.Pending or BookingStatus.Approved))
+        if (requireEditable && booking.Status is not (BookingStatus.Pending or BookingStatus.Approved))
             throw new GraphQLException("Изменить можно только ожидающее или одобренное бронирование");
 
         return booking;
@@ -467,4 +795,5 @@ public record UpdateCartDetailsInput(
     Optional<string?> Comment = default
 );
 
-public record CartEquipmentOption(int Id, string InventoryNumber, bool Operable, bool? Available);
+public record CartEquipmentOption(int Id, string InventoryNumber, bool Operable, bool? Available, bool Archived = false);
+public record CartModelEquipmentOptions(int ModelId, List<CartEquipmentOption> Options);

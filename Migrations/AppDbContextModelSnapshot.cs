@@ -88,6 +88,9 @@ namespace GUtv_backend_dotnet.Migrations
                     b.Property<DateTime>("NextAttemptAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<bool>("PhotoSent")
+                        .HasColumnType("boolean");
+
                     b.Property<DateTime?>("SentAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -144,6 +147,14 @@ namespace GUtv_backend_dotnet.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("UserId");
+
+                    b.HasIndex("CreationTime", "Id")
+                        .IsDescending();
+
+                    b.HasIndex("Status", "CreationTime", "Id")
+                        .IsDescending(false, true, true);
+
+                    b.HasIndex("Status", "EndTime", "StartTime");
 
                     b.ToTable("Bookings");
                 });
@@ -224,12 +235,18 @@ namespace GUtv_backend_dotnet.Migrations
                     b.Property<int?>("EditingBookingId")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("EditingBookingRevision")
+                        .HasColumnType("integer");
+
                     b.Property<DateTime?>("EndTime")
                         .HasColumnType("timestamp with time zone");
 
                     b.Property<string>("Reason")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("integer");
 
                     b.Property<DateTime?>("StartTime")
                         .HasColumnType("timestamp with time zone");
@@ -241,6 +258,8 @@ namespace GUtv_backend_dotnet.Migrations
                         .HasColumnType("integer");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("EditingBookingId");
 
                     b.HasIndex("UserId")
                         .IsUnique();
@@ -557,6 +576,12 @@ namespace GUtv_backend_dotnet.Migrations
                     b.HasIndex("NormalizedLogin")
                         .IsUnique();
 
+                    b.HasIndex("TelegramChatId")
+                        .HasFilter("\"TelegramChatId\" IS NOT NULL");
+
+                    b.HasIndex("TelegramLinkCode")
+                        .HasFilter("\"TelegramLinkCode\" IS NOT NULL");
+
                     b.ToTable("Users");
                 });
 
@@ -652,6 +677,11 @@ namespace GUtv_backend_dotnet.Migrations
 
             modelBuilder.Entity("GUtv_backend_dotnet.Models.Cart", b =>
                 {
+                    b.HasOne("GUtv_backend_dotnet.Models.Booking", null)
+                        .WithMany()
+                        .HasForeignKey("EditingBookingId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("GUtv_backend_dotnet.Models.User", "User")
                         .WithOne("Cart")
                         .HasForeignKey("GUtv_backend_dotnet.Models.Cart", "UserId")

@@ -1,4 +1,3 @@
-using System.Security.Claims;
 using System.Text.Json;
 using GUtv_backend_dotnet.Data;
 using GUtv_backend_dotnet.Models;
@@ -9,28 +8,64 @@ namespace GUtv_backend_dotnet.Services;
 
 public class EquipmentService(AppDbContext db, EquipmentImageStore? images = null)
 {
+    public const int MaxInitialItemCount = 100;
+
     public async Task<EqModel> CreateModelAsync(CreateEqModelInput input)
     {
         ValidateModelInput(input);
+        if (input.InitialItemCount is < 0 or > MaxInitialItemCount)
+            throw new GraphQLException($"Количество экземпляров должно быть от 0 до {MaxInitialItemCount}");
 
         var normalizedDescription = NormalizeDescription(input.Description);
         var normalizedName = input.Name.Trim();
-        var exists = await db.EqModels.AnyAsync(m => EF.Functions.ILike(m.Name, normalizedName));
-        if (exists)
-            throw new GraphQLException("Оборудование с таким названием уже существует");
+        var lowerName = normalizedName.ToLowerInvariant();
+        var attributesJson = NormalizeJson(input.AttributesJson);
 
-        var model = new EqModel
+        await using var transaction = db.Database.IsRelational()
+            ? await db.Database.BeginTransactionAsync() : null;
+        try
         {
-            Name = normalizedName,
-            Description = normalizedDescription,
-            Category = input.Category,
-            Access = ResolveAccess(normalizedName, input.Osnova),
-            AttributesJson = NormalizeJson(input.AttributesJson)
-        };
+            var exists = await db.EqModels.AnyAsync(m => m.Name.ToLower() == lowerName);
+            if (exists)
+                throw new GraphQLException("Оборудование с таким названием уже существует");
 
-        db.EqModels.Add(model);
-        await db.SaveChangesAsync();
-        return model;
+            var model = new EqModel
+            {
+                Name = normalizedName,
+                Description = normalizedDescription,
+                Category = input.Category,
+                Access = ResolveAccess(normalizedName, input.Osnova),
+                AttributesJson = attributesJson
+            };
+
+            db.EqModels.Add(model);
+            await db.SaveChangesAsync();
+
+            if (input.InitialItemCount > 0)
+            {
+                var categoryCode = (int)model.Category;
+                for (var sequence = 1; sequence <= input.InitialItemCount; sequence++)
+                {
+                    db.EqItems.Add(new EqItem
+                    {
+                        EqModelId = model.Id,
+                        EqModel = model,
+                        InventoryNumber = $"{categoryCode}-{model.Id:D3}-{sequence:D2}",
+                        Operable = true
+                    });
+                }
+                await db.SaveChangesAsync();
+            }
+
+            if (transaction is not null) await transaction.CommitAsync();
+            return model;
+        }
+        catch
+        {
+            if (transaction is not null) await transaction.RollbackAsync();
+            db.ChangeTracker.Clear();
+            throw;
+        }
     }
 
     public async Task<List<EqModel>> GetAllModelsAsync()
@@ -38,6 +73,13 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
         return await db.EqModels
             .AsNoTracking()
             .Include(m => m.Photos.OrderBy(p => p.Order))
+            .ToListAsync();
+    }
+
+    public async Task<List<EqModel>> GetAllModelSummariesAsync()
+    {
+        return await db.EqModels
+            .AsNoTracking()
             .ToListAsync();
     }
 
@@ -58,10 +100,11 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
         if (string.IsNullOrWhiteSpace(name))
             throw new GraphQLException("Название не может быть пустым");
 
+        var lowerNeedle = name.Trim().ToLowerInvariant();
         var models = await db.EqModels
             .AsNoTracking()
             .Include(m => m.Photos.OrderBy(p => p.Order))
-            .Where(m => EF.Functions.ILike(m.Name, $"%{name.Trim()}%"))
+            .Where(m => m.Name.ToLower().Contains(lowerNeedle))
             .ToListAsync();
 
         if (models.Count == 0)
@@ -109,6 +152,7 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
     {
         var models = await db.EqModels
             .AsNoTracking()
+            .AsSplitQuery()
             .Include(m => m.Photos.OrderBy(p => p.Order))
             .Include(m => m.EqItems.Where(i => i.ArchivedAt == null).OrderBy(i => i.Id))
             .ToListAsync();
@@ -138,8 +182,9 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
             ?? throw new GraphQLException($"Модель оборудования с ID {id} не найдена");
 
         var normalizedName = input.Name.Trim();
+        var lowerName = normalizedName.ToLowerInvariant();
         var nameExists = await db.EqModels.AnyAsync(m =>
-            m.Id != id && EF.Functions.ILike(m.Name, normalizedName));
+            m.Id != id && m.Name.ToLower() == lowerName);
         if (nameExists)
             throw new GraphQLException("Оборудование с таким названием уже существует");
 
@@ -166,13 +211,16 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
             ?? throw new GraphQLException($"Модель оборудования с ID {id} не найдена");
 
         var normalizedName = input.Name.Trim();
+        var lowerName = normalizedName.ToLowerInvariant();
         var nameExists = await db.EqModels.AnyAsync(m =>
-            m.Id != id && EF.Functions.ILike(m.Name, normalizedName));
+            m.Id != id && m.Name.ToLower() == lowerName);
         if (nameExists)
             throw new GraphQLException("Оборудование с таким названием уже существует");
 
         model.Name = normalizedName;
         model.Description = normalizedDescription;
+        if (normalizedName.Contains("Ronin", StringComparison.OrdinalIgnoreCase))
+            model.Access = EqAccess.Ronin;
         if (input.AttributesJson is not null)
             model.AttributesJson = NormalizeJson(input.AttributesJson);
 
@@ -188,40 +236,47 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
     {
         await using var transaction = db.Database.IsRelational()
             ? await db.Database.BeginTransactionAsync() : null;
-        if (db.Database.IsNpgsql())
-            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT 1 FROM \"EqModels\" WHERE \"Id\" = {id} FOR UPDATE");
-        var model = await db.EqModels.Include(m => m.Photos).FirstOrDefaultAsync(m => m.Id == id)
-            ?? throw new GraphQLException($"Модель оборудования с ID {id} не найдена");
-
-        var hasBookingHistory = await db.BookingItems
-            .AnyAsync(item => item.EqItem.EqModelId == id);
-        if (hasBookingHistory)
+        try
         {
-            throw new GraphQLException(
-                "Нельзя удалить модель оборудования, которая присутствует в истории бронирований");
-        }
+            // Share the per-model advisory lock with booking allocation, item CRUD, and photo uploads.
+            await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.EquipmentModel, id);
+            var model = await db.EqModels.Include(m => m.Photos).FirstOrDefaultAsync(m => m.Id == id)
+                ?? throw new GraphQLException($"Модель оборудования с ID {id} не найдена");
 
-        db.EqModels.Remove(model);
-        await db.SaveChangesAsync();
-        if (transaction is not null) await transaction.CommitAsync();
-        foreach (var photo in model.Photos) images?.Delete(photo.Url);
-        return true;
+            var hasBookingHistory = await db.BookingItems
+                .AnyAsync(item => item.EqItem.EqModelId == id);
+            if (hasBookingHistory)
+            {
+                throw new GraphQLException(
+                    "Нельзя удалить модель оборудования, которая присутствует в истории бронирований");
+            }
+
+            db.EqModels.Remove(model);
+            await db.SaveChangesAsync();
+            if (transaction is not null) await transaction.CommitAsync();
+            foreach (var photo in model.Photos) images?.Delete(photo.Url);
+            return true;
+        }
+        catch
+        {
+            if (transaction is not null) await transaction.RollbackAsync();
+            db.ChangeTracker.Clear();
+            throw;
+        }
     }
 
     public async Task<EqItem> CreateItemAsync(int eqModelId)
     {
-        var model = await db.EqModels.FirstOrDefaultAsync(m => m.Id == eqModelId)
-            ?? throw new GraphQLException("Модель оборудования не найдена");
-
-        var categoryCode = (int)model.Category;
-
-        await using var transaction = await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+        await using var transaction = db.Database.IsRelational()
+            ? await db.Database.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted) : null;
 
         try
         {
-            await db.Database.ExecuteSqlRawAsync(
-                "SELECT 1 FROM \"EqModels\" WHERE \"Id\" = {0} FOR UPDATE",
-                eqModelId);
+            await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.EquipmentModel, eqModelId);
+
+            var model = await db.EqModels.FirstOrDefaultAsync(m => m.Id == eqModelId)
+                ?? throw new GraphQLException("Модель оборудования не найдена");
+            var categoryCode = (int)model.Category;
 
             var itemNumbers = await db.EqItems
                 .Where(i => i.EqModelId == eqModelId)
@@ -242,7 +297,7 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
 
             db.EqItems.Add(item);
             await db.SaveChangesAsync();
-            await transaction.CommitAsync();
+            if (transaction is not null) await transaction.CommitAsync();
 
             return await db.EqItems
                 .AsNoTracking()
@@ -251,7 +306,8 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
         }
         catch
         {
-            await transaction.RollbackAsync();
+            if (transaction is not null) await transaction.RollbackAsync();
+            db.ChangeTracker.Clear();
             throw;
         }
     }
@@ -312,14 +368,36 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
 
     public async Task<EqItem> ToggleItemAvailabilityAsync(int id)
     {
-        var item = await db.EqItems
-            .Include(i => i.EqModel)
-            .FirstOrDefaultAsync(i => i.Id == id && i.ArchivedAt == null)
-            ?? throw new GraphQLException($"Экземпляр оборудования с ID {id} не найден");
+        await using var transaction = db.Database.IsRelational()
+            ? await db.Database.BeginTransactionAsync() : null;
+        try
+        {
+            var modelId = await db.EqItems.AsNoTracking()
+                .Where(i => i.Id == id && i.ArchivedAt == null)
+                .Select(i => (int?)i.EqModelId)
+                .FirstOrDefaultAsync()
+                ?? throw new GraphQLException($"Экземпляр оборудования с ID {id} не найден");
 
-        item.Operable = !item.Operable;
-        await db.SaveChangesAsync();
-        return item;
+            // Share the per-model advisory lock with booking allocation and item mutations
+            // so toggling operability cannot race a concurrent booking check.
+            await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.EquipmentModel, modelId);
+
+            var item = await db.EqItems
+                .Include(i => i.EqModel)
+                .FirstOrDefaultAsync(i => i.Id == id && i.ArchivedAt == null)
+                ?? throw new GraphQLException($"Экземпляр оборудования с ID {id} не найден");
+
+            item.Operable = !item.Operable;
+            await db.SaveChangesAsync();
+            if (transaction is not null) await transaction.CommitAsync();
+            return item;
+        }
+        catch
+        {
+            if (transaction is not null) await transaction.RollbackAsync();
+            db.ChangeTracker.Clear();
+            throw;
+        }
     }
 
     // Any unit can be removed. A unit that was never booked is deleted; one with booking
@@ -330,15 +408,20 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
             ? await db.Database.BeginTransactionAsync() : null;
         try
         {
-            var item = await db.EqItems
-                .FirstOrDefaultAsync(i => i.Id == id && i.ArchivedAt == null)
+            var modelId = await db.EqItems.AsNoTracking()
+                .Where(i => i.Id == id && i.ArchivedAt == null)
+                .Select(i => (int?)i.EqModelId)
+                .FirstOrDefaultAsync()
                 ?? throw new GraphQLException($"Экземпляр оборудования с ID {id} не найден");
 
             // Booking allocation takes the same per-model lock, so a booking cannot claim
             // this unit between the checks below and its removal.
-            if (db.Database.IsNpgsql())
-                await db.Database.ExecuteSqlInterpolatedAsync(
-                    $"SELECT pg_advisory_xact_lock(1, {item.EqModelId})");
+            await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.EquipmentModel, modelId);
+
+            // Re-read inside the lock to eliminate TOCTOU races with concurrent deletion.
+            var item = await db.EqItems
+                .FirstOrDefaultAsync(i => i.Id == id && i.ArchivedAt == null)
+                ?? throw new GraphQLException($"Экземпляр оборудования с ID {id} не найден");
 
             var activeBookingId = await db.BookingItems
                 .Where(bi => bi.EqItemId == id &&
@@ -375,17 +458,6 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
             db.ChangeTracker.Clear();
             throw;
         }
-    }
-
-    public int GetRequiredUserId(ClaimsPrincipal? user)
-    {
-        var value = user?.FindFirstValue(ClaimTypes.NameIdentifier)
-            ?? user?.FindFirstValue("sub");
-
-        if (!int.TryParse(value, out var userId))
-            throw new GraphQLException("Не удалось получить идентификатор пользователя из токена");
-
-        return userId;
     }
 
     private static EqAccess ResolveAccess(string name, bool osnova)
@@ -452,7 +524,8 @@ public record CreateEqModelInput(
     string? Description,
     EqCategory Category,
     string? AttributesJson,
-    bool Osnova = false
+    bool Osnova = false,
+    int InitialItemCount = 0
 );
 
 public record UpdateEqModelPropertiesInput(

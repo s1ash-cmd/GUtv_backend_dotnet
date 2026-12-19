@@ -27,6 +27,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
 
         modelBuilder.Entity<User>().Property(u => u.BanReason).HasMaxLength(1000);
         modelBuilder.Entity<User>().Property(u => u.AvatarUrl).HasMaxLength(128);
+        modelBuilder.Entity<User>()
+            .HasIndex(u => u.TelegramChatId)
+            .HasFilter("\"TelegramChatId\" IS NOT NULL");
+        modelBuilder.Entity<User>()
+            .HasIndex(u => u.TelegramLinkCode)
+            .HasFilter("\"TelegramLinkCode\" IS NOT NULL");
 
         modelBuilder.Entity<PasswordResetRequest>().HasIndex(r => r.TokenHash).IsUnique();
         modelBuilder.Entity<PasswordResetRequest>().Property(r => r.TokenHash).HasMaxLength(64);
@@ -41,6 +47,14 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .HasForeignKey(s => s.UserId).OnDelete(DeleteBehavior.Cascade);
 
         modelBuilder.Entity<Booking>().Property(b => b.Revision).HasDefaultValue(1).IsConcurrencyToken();
+        modelBuilder.Entity<Booking>()
+            .HasIndex(b => new { b.CreationTime, b.Id })
+            .IsDescending(true, true);
+        modelBuilder.Entity<Booking>()
+            .HasIndex(b => new { b.Status, b.CreationTime, b.Id })
+            .IsDescending(false, true, true);
+        modelBuilder.Entity<Booking>()
+            .HasIndex(b => new { b.Status, b.EndTime, b.StartTime });
 
         modelBuilder.Entity<BookingEquipmentChange>().HasKey(change => new { change.BookingId, change.Revision });
         modelBuilder.Entity<BookingEquipmentChange>().HasOne<Booking>().WithMany()
@@ -118,6 +132,12 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .WithOne(u => u.Cart)
             .HasForeignKey<Cart>(c => c.UserId)
             .OnDelete(DeleteBehavior.Cascade);
+
+        modelBuilder.Entity<Cart>()
+            .HasOne<Booking>()
+            .WithMany()
+            .HasForeignKey(c => c.EditingBookingId)
+            .OnDelete(DeleteBehavior.SetNull);
 
         modelBuilder.Entity<CartItem>()
             .HasOne(ci => ci.Cart)

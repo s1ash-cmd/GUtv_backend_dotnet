@@ -39,28 +39,53 @@ public class AnnouncementService(AppDbContext db, AnnouncementImageStore images)
             throw new GraphQLException("Фото должно быть не больше 5 МБ");
         var photoHash = imageBase64 is null ? null : Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(imageBase64)));
 
-        await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        // Serializes duplicate submissions, including a repeated Telegram callback.
-        await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(6, 0)", ct);
-        var author = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == authorId, ct);
-        if (author is null || author.Banned || author.Role != UserRole.Admin)
+        var normalizedTitle = title.Trim();
+        var normalizedBody = body.Trim();
+
+        // Fast pre-checks before encoding/saving image bytes so unauthorized or duplicate
+        // requests never touch disk or hold a DB lock while processing images.
+        var preAuthor = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == authorId, ct);
+        if (preAuthor is null || preAuthor.Banned || preAuthor.Role != UserRole.Admin)
             throw new GraphQLException("Публиковать объявления могут только действующие администраторы");
 
-        var existing = await db.Announcements.SingleOrDefaultAsync(a => a.RequestId == requestId, ct);
-        if (existing is not null)
+        var preExisting = await db.Announcements.AsNoTracking().SingleOrDefaultAsync(a => a.RequestId == requestId, ct);
+        if (preExisting is not null)
         {
-            if (existing.AuthorId != authorId || existing.Title != title.Trim() || existing.Body != body.Trim() || existing.PhotoHash != photoHash)
+            if (preExisting.AuthorId != authorId || preExisting.Title != normalizedTitle ||
+                preExisting.Body != normalizedBody || preExisting.PhotoHash != photoHash)
                 throw new GraphQLException("Этот идентификатор уже использован для другой публикации");
-            await transaction.CommitAsync(ct);
-            return existing;
+            return preExisting;
         }
 
+        // Decode/encode the image outside the transaction and advisory lock.
         var photoUrl = imageBase64 is null ? null : await images.SaveAsync(imageBase64, ct);
+        var committed = false;
         try
         {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            // Serializes duplicate submissions, including a repeated Telegram callback.
+            await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.AnnouncementPublish, 0, ct, executeOnRelationalTestProvider: true);
+
+            var author = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == authorId, ct);
+            if (author is null || author.Banned || author.Role != UserRole.Admin)
+                throw new GraphQLException("Публиковать объявления могут только действующие администраторы");
+
+            var existing = await db.Announcements.AsNoTracking().SingleOrDefaultAsync(a => a.RequestId == requestId, ct);
+            if (existing is not null)
+            {
+                if (existing.AuthorId != authorId || existing.Title != normalizedTitle ||
+                    existing.Body != normalizedBody || existing.PhotoHash != photoHash)
+                    throw new GraphQLException("Этот идентификатор уже использован для другой публикации");
+                await transaction.CommitAsync(ct);
+                // Another concurrent request already persisted this publication and its image.
+                images.Delete(photoUrl);
+                committed = true;
+                return existing;
+            }
+
             var announcement = new Announcement
             {
-                Title = title.Trim(), Body = body.Trim(), AuthorId = authorId,
+                Title = normalizedTitle, Body = normalizedBody, AuthorId = authorId,
                 PhotoUrl = photoUrl, PhotoHash = photoHash,
                 AuthorName = author.Name, CreatedAt = DateTime.UtcNow, RequestId = requestId
             };
@@ -74,9 +99,15 @@ public class AnnouncementService(AppDbContext db, AnnouncementImageStore images)
             }));
             await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
+            committed = true;
             return announcement;
         }
-        catch { images.Delete(photoUrl); throw; }
+        catch
+        {
+            db.ChangeTracker.Clear();
+            if (!committed) images.Delete(photoUrl);
+            throw;
+        }
     }
 
     public async Task<bool> DeleteAsync(int announcementId, int adminId, CancellationToken ct)
@@ -85,21 +116,30 @@ public class AnnouncementService(AppDbContext db, AnnouncementImageStore images)
             throw new GraphQLException("Некорректный идентификатор объявления");
 
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        // Wait for an in-progress delivery before removing its announcement and queued messages.
-        await db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(5, 0)", ct);
+        try
+        {
+            // Wait for an in-progress delivery claim/update before removing its announcement and queued messages.
+            await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.AnnouncementDelivery, 0, ct, executeOnRelationalTestProvider: true);
 
-        var admin = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == adminId, ct);
-        if (admin is null || admin.Banned || admin.Role != UserRole.Admin)
-            throw new GraphQLException("Удалять объявления могут только действующие администраторы");
+            var admin = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == adminId, ct);
+            if (admin is null || admin.Banned || admin.Role != UserRole.Admin)
+                throw new GraphQLException("Удалять объявления могут только действующие администраторы");
 
-        var announcement = await db.Announcements.SingleOrDefaultAsync(a => a.Id == announcementId, ct);
-        if (announcement is null)
-            return false;
+            var announcement = await db.Announcements.SingleOrDefaultAsync(a => a.Id == announcementId, ct);
+            if (announcement is null)
+                return false;
 
-        db.Announcements.Remove(announcement);
-        await db.SaveChangesAsync(ct);
-        await transaction.CommitAsync(ct);
-        images.Delete(announcement.PhotoUrl);
-        return true;
+            db.Announcements.Remove(announcement);
+            await db.SaveChangesAsync(ct);
+            await transaction.CommitAsync(ct);
+            images.Delete(announcement.PhotoUrl);
+            return true;
+        }
+        catch
+        {
+            await transaction.RollbackAsync(CancellationToken.None);
+            db.ChangeTracker.Clear();
+            throw;
+        }
     }
 }

@@ -103,10 +103,8 @@ public class BookingPaginationTests
         };
         var queries = new BookingQueries();
 
-        var page = await queries.GetMyBookingsPage(accessor, new EquipmentService(fixture.Db),
-            fixture.Service, page: 2);
-        var otherOwner = await queries.GetMyBookingsPage(accessor, new EquipmentService(fixture.Db),
-            fixture.Service, search: "BetaLogin");
+        var page = await queries.GetMyBookingsPage(accessor, fixture.Service, page: 2);
+        var otherOwner = await queries.GetMyBookingsPage(accessor, fixture.Service, search: "BetaLogin");
 
         Assert.Equal(40, page.TotalCount);
         Assert.Equal(10, page.Items.Count);
@@ -341,9 +339,13 @@ public class BookingPaginationTests
         var byUserAuth = Assert.Single(byUser.Directives, d => d.Type.Name == "authorize").AsValue<AuthorizeDirective>();
         Assert.Equal(new[] { "Admin" }, byUserAuth.Roles);
 
+        Assert.Equal(5, all.Arguments.Count);
+        Assert.Equal("Boolean!", FormatType(all.Arguments["excludePending"].Type));
+        Assert.Equal("false", all.Arguments["excludePending"].DefaultValue!.ToString());
+        Assert.Equal(4, mine.Arguments.Count);
+
         foreach (var field in new[] { all, mine })
         {
-            Assert.Equal(4, field.Arguments.Count);
             Assert.Equal("Int!", FormatType(field.Arguments["page"].Type));
             Assert.Equal("1", field.Arguments["page"].DefaultValue!.ToString());
             Assert.Equal("String", FormatType(field.Arguments["search"].Type));
@@ -371,6 +373,45 @@ public class BookingPaginationTests
         Assert.Same(payload, history.Type.NamedType());
         var historyAuth = Assert.Single(history.Directives, d => d.Type.Name == "authorize").AsValue<AuthorizeDirective>();
         Assert.Equal(new[] { "Admin" }, historyAuth.Roles);
+    }
+
+    [Fact]
+    public async Task AllBookingsPageExcludePendingFiltersPendingAndKeepsAccurateTotalCount()
+    {
+        var statuses = new[]
+        {
+            BookingStatus.Pending,
+            BookingStatus.Pending,
+            BookingStatus.Approved,
+            BookingStatus.Completed,
+            BookingStatus.Cancelled
+        };
+        await using var fixture = await Fixture.CreateAsync(statuses.Length, booking =>
+        {
+            booking.Status = statuses[booking.Id - 1];
+        });
+
+        var withoutPending = await fixture.Service.GetAllBookingsPageAsync(
+            page: 1,
+            search: null,
+            status: null,
+            oldestFirst: false,
+            excludePending: true);
+
+        Assert.Equal(3, withoutPending.TotalCount);
+        Assert.Equal(3, withoutPending.Items.Count);
+        Assert.DoesNotContain(withoutPending.Items, b => b.Status == BookingStatus.Pending);
+
+        var onlyPending = await fixture.Service.GetAllBookingsPageAsync(
+            page: 1,
+            search: null,
+            status: BookingStatus.Pending,
+            oldestFirst: false,
+            excludePending: true);
+
+        // Explicit status=Pending overrides excludePending
+        Assert.Equal(2, onlyPending.TotalCount);
+        Assert.All(onlyPending.Items, b => Assert.Equal(BookingStatus.Pending, b.Status));
     }
 
     private static string FormatType(IType type) => type switch

@@ -1,4 +1,3 @@
-using System.Security.Claims;
 using GUtv_backend_dotnet.Data;
 using GUtv_backend_dotnet.Models;
 using GUtv_backend_dotnet.Services;
@@ -20,10 +19,10 @@ public class UserQueries
 
     [Authorize]
     public Task<List<UserSessionPayload>> GetMySessions(IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService, UserSessionService sessionService)
+        UserSessionService sessionService)
     {
         var principal = httpContextAccessor.HttpContext?.User;
-        var userId = equipmentService.GetRequiredUserId(principal);
+        var userId = CurrentUserClaims.GetRequiredUserId(principal);
         return sessionService.GetActiveAsync(userId, UserSessionService.GetRequiredSessionId(principal));
     }
 
@@ -46,10 +45,9 @@ public class UserQueries
     [Authorize]
     public async Task<User> Me(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         AppDbContext db)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
 
         return await db.Users.FirstOrDefaultAsync(u => u.Id == userId)
             ?? throw new GraphQLException("Пользователь не найден");

@@ -15,6 +15,9 @@ public class UserService
         _db = db;
     }
 
+    public const int MaxLoginLength = 64;
+    public const int MaxNameLength = 120;
+
     public async Task<User> CreateUser(
         string login, string password, string name,
         UserRole role = UserRole.User, int? joinYear = null)
@@ -25,46 +28,62 @@ public class UserService
         if (string.IsNullOrWhiteSpace(name))
             throw new GraphQLException("Имя обязательно");
 
-        if (string.IsNullOrWhiteSpace(password) || password.Length < 8)
-            throw new GraphQLException("Пароль обязателен и должен быть не короче 8 символов");
-
         login = login.Trim();
         name = name.Trim();
+
+        if (login.Length > MaxLoginLength)
+            throw new GraphQLException($"Логин не должен превышать {MaxLoginLength} символов");
+
+        if (login.Any(char.IsWhiteSpace))
+            throw new GraphQLException("Логин не должен содержать пробелы");
+
+        if (name.Length > MaxNameLength)
+            throw new GraphQLException($"Имя не должно превышать {MaxNameLength} символов");
+
+        PasswordService.ValidatePassword(password);
 
         // Hash outside the lock so password hashing does not serialize registrations.
         var passwordHash = HashPassword(password);
         await using var transaction = await _db.Database.BeginTransactionAsync();
-        // A single database lock also makes first-administrator selection atomic.
-        await _db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(4, 0)");
-
-        if (await FindByLogin(login).AnyAsync())
-            throw new GraphQLException("Пользователь с таким логином уже существует");
-
-        var user = new User
-        {
-            Login = login,
-            PasswordHash = passwordHash,
-            Name = name,
-            AvatarSeed = GenerateAvatarSeed(),
-            Role = role,
-            JoinYear = joinYear ?? DateTime.UtcNow.Year
-        };
-
-        if (!await _db.Users.AnyAsync())
-            user.Role = UserRole.Admin;
-
-        _db.Users.Add(user);
         try
         {
+            // A single database lock also makes first-administrator selection atomic.
+            await AdvisoryLocks.AcquireAsync(_db, AdvisoryLockGroup.UserRegistration, 0);
+
+            if (await FindByLogin(login).AnyAsync())
+                throw new GraphQLException("Пользователь с таким логином уже существует");
+
+            var user = new User
+            {
+                Login = login,
+                PasswordHash = passwordHash,
+                Name = name,
+                AvatarSeed = GenerateAvatarSeed(),
+                Role = role,
+                JoinYear = joinYear ?? DateTime.UtcNow.Year
+            };
+
+            if (!await _db.Users.AnyAsync())
+                user.Role = UserRole.Admin;
+
+            _db.Users.Add(user);
             await _db.SaveChangesAsync();
             await transaction.CommitAsync();
+            return user;
         }
         catch (DbUpdateException ex) when (ex.InnerException is PostgresException
                { SqlState: PostgresErrorCodes.UniqueViolation, ConstraintName: "IX_Users_NormalizedLogin" })
         {
+            await transaction.RollbackAsync();
+            _db.ChangeTracker.Clear();
             throw new GraphQLException("Пользователь с таким логином уже существует");
         }
-        return user;
+        catch
+        {
+            await transaction.RollbackAsync();
+            _db.ChangeTracker.Clear();
+            throw;
+        }
     }
 
     public async Task<User?> GetByLoginAsync(string login)
@@ -294,11 +313,8 @@ public class UserService
 
     // Code generation and linking share one lock, so an active code belongs to one account
     // and a Telegram chat is linked to at most one account.
-    private async Task LockTelegramLinksAsync()
-    {
-        if (_db.Database.IsNpgsql())
-            await _db.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(7, 0)");
-    }
+    private Task LockTelegramLinksAsync() =>
+        AdvisoryLocks.AcquireAsync(_db, AdvisoryLockGroup.TelegramLink, 0);
 
     private static string HashPassword(string password)
     {

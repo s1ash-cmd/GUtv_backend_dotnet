@@ -9,13 +9,13 @@ public sealed class FeedbackMutations
 {
     [Authorize]
     public Task<bool> UploadFeedbackPhoto(Guid requestId, int position, string name, string imageBase64,
-        FeedbackService service, EquipmentService equipment, IHttpContextAccessor http, CancellationToken ct) =>
-        service.UploadPhotoAsync(equipment.GetRequiredUserId(http.HttpContext?.User), requestId, position, name, imageBase64, ct);
+        FeedbackService service, IHttpContextAccessor http, CancellationToken ct) =>
+        service.UploadPhotoAsync(CurrentUserClaims.GetRequiredUserId(http.HttpContext?.User), requestId, position, name, imageBase64, ct);
 
     [Authorize]
     public Task<FeedbackItem> CreateFeedback(Guid requestId, FeedbackKind kind, string subject, string message, int photoCount,
-        FeedbackService service, EquipmentService equipment, IHttpContextAccessor http, CancellationToken ct) =>
-        service.CreateAsync(equipment.GetRequiredUserId(http.HttpContext?.User), requestId, kind, subject, message, photoCount, ct);
+        FeedbackService service, IHttpContextAccessor http, CancellationToken ct) =>
+        service.CreateAsync(CurrentUserClaims.GetRequiredUserId(http.HttpContext?.User), requestId, kind, subject, message, photoCount, ct);
 
     [Authorize(Roles = ["Admin"])]
     public Task<FeedbackItem> UpdateFeedback(int id, int revision, FeedbackStatus status, string? reply,

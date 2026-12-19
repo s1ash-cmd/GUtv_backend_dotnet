@@ -83,6 +83,44 @@ public class TelegramNotificationService(
         }
     }
 
+    public async Task NotifyBookingSubmittedAsync(
+        Booking booking, bool isUpdated, int? actorUserId, CancellationToken cancellationToken = default)
+    {
+        Booking loadedBooking;
+        try
+        {
+            loadedBooking = await LoadBooking(booking.Id, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Could not load booking {BookingId} for Telegram notifications", booking.Id);
+            return;
+        }
+
+        await NotifyAdminsBookingSubmittedCoreAsync(loadedBooking, isUpdated, cancellationToken);
+        await NotifyUserBookingSubmittedCoreAsync(loadedBooking, isUpdated, actorUserId, cancellationToken);
+    }
+
+    public async Task NotifyBookingDecisionAsync(
+        Booking booking, BookingStatus oldStatus, int actorUserId, CancellationToken cancellationToken = default)
+    {
+        Booking loadedBooking;
+        try
+        {
+            loadedBooking = await LoadBooking(booking.Id, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Could not load booking {BookingId} for Telegram decision notifications", booking.Id);
+            return;
+        }
+
+        await NotifyUserBookingStatusChangedCoreAsync(loadedBooking, oldStatus, cancellationToken);
+        await NotifyAdminsBookingDecidedCoreAsync(loadedBooking, oldStatus, actorUserId, cancellationToken);
+    }
+
     public Task NotifyAdminsNewBooking(Booking booking, CancellationToken cancellationToken = default) =>
         NotifyAdminsBookingSubmitted(booking, isUpdated: false, cancellationToken);
 
@@ -93,14 +131,27 @@ public class TelegramNotificationService(
     {
         try
         {
-            var admins = await db.Users
+            var loadedBooking = await LoadBooking(booking.Id, cancellationToken);
+            await NotifyAdminsBookingSubmittedCoreAsync(loadedBooking, isUpdated, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Telegram admin notification failed for booking {BookingId}", booking.Id);
+        }
+    }
+
+    private async Task NotifyAdminsBookingSubmittedCoreAsync(Booking loadedBooking, bool isUpdated, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var admins = await db.Users.AsNoTracking()
                 .Where(u => u.Role == UserRole.Admin && !u.Banned && u.TelegramChatId > 0)
                 .ToListAsync(cancellationToken);
 
             if (admins.Count == 0)
                 return;
 
-            var loadedBooking = await LoadBooking(booking.Id, cancellationToken);
             var message = BuildBookingSubmittedMessage(loadedBooking, isUpdated);
             var keyboard = new InlineKeyboardMarkup(new[]
             {
@@ -122,16 +173,18 @@ public class TelegramNotificationService(
                         replyMarkup: keyboard,
                         cancellationToken: cancellationToken);
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     logger.LogError(ex, "Telegram notification failed for admin {UserId}, booking {BookingId}",
-                        admin.Id, booking.Id);
+                        admin.Id, loadedBooking.Id);
                 }
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Telegram admin notification failed for booking {BookingId}", booking.Id);
+            logger.LogError(ex, "Telegram admin notification failed for booking {BookingId}", loadedBooking.Id);
         }
     }
 
@@ -147,6 +200,20 @@ public class TelegramNotificationService(
         try
         {
             var loadedBooking = await LoadBooking(booking.Id, cancellationToken);
+            await NotifyUserBookingSubmittedCoreAsync(loadedBooking, isUpdated, actorUserId, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Telegram user submission notification failed for booking {BookingId}", booking.Id);
+        }
+    }
+
+    private async Task NotifyUserBookingSubmittedCoreAsync(
+        Booking loadedBooking, bool isUpdated, int? actorUserId, CancellationToken cancellationToken)
+    {
+        try
+        {
             if (loadedBooking.User.TelegramChatId is null or <= 0)
                 return;
 
@@ -157,9 +224,10 @@ public class TelegramNotificationService(
                 text: BuildUserBookingSubmittedMessage(loadedBooking, isUpdated, actorUserId),
                 cancellationToken: cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Telegram user submission notification failed for booking {BookingId}", booking.Id);
+            logger.LogError(ex, "Telegram user submission notification failed for booking {BookingId}", loadedBooking.Id);
         }
     }
 
@@ -169,6 +237,20 @@ public class TelegramNotificationService(
         try
         {
             var loadedBooking = await LoadBooking(booking.Id, cancellationToken);
+            await NotifyUserBookingStatusChangedCoreAsync(loadedBooking, oldStatus, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Telegram user notification failed for booking {BookingId}", booking.Id);
+        }
+    }
+
+    private async Task NotifyUserBookingStatusChangedCoreAsync(
+        Booking loadedBooking, BookingStatus oldStatus, CancellationToken cancellationToken)
+    {
+        try
+        {
             if (loadedBooking.User.TelegramChatId is null or <= 0)
                 return;
 
@@ -179,9 +261,10 @@ public class TelegramNotificationService(
                 parseMode: ParseMode.Html,
                 cancellationToken: cancellationToken);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Telegram user notification failed for booking {BookingId}", booking.Id);
+            logger.LogError(ex, "Telegram user notification failed for booking {BookingId}", loadedBooking.Id);
         }
     }
 
@@ -197,6 +280,23 @@ public class TelegramNotificationService(
         try
         {
             var loadedBooking = await LoadBooking(booking.Id, cancellationToken);
+            await NotifyAdminsBookingDecidedCoreAsync(loadedBooking, oldStatus, actorUserId, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "Telegram decision notification failed for booking {BookingId}", booking.Id);
+        }
+    }
+
+    private async Task NotifyAdminsBookingDecidedCoreAsync(
+        Booking loadedBooking, BookingStatus oldStatus, int actorUserId, CancellationToken cancellationToken)
+    {
+        if (oldStatus != BookingStatus.Pending)
+            return;
+
+        try
+        {
             if (loadedBooking.Status == BookingStatus.Pending)
                 return;
 
@@ -222,16 +322,18 @@ public class TelegramNotificationService(
                         parseMode: ParseMode.Html,
                         cancellationToken: cancellationToken);
                 }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     logger.LogError(ex, "Telegram decision notification failed for admin {UserId}, booking {BookingId}",
-                        admin.Id, booking.Id);
+                        admin.Id, loadedBooking.Id);
                 }
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
-            logger.LogError(ex, "Telegram decision notification failed for booking {BookingId}", booking.Id);
+            logger.LogError(ex, "Telegram decision notification failed for booking {BookingId}", loadedBooking.Id);
         }
     }
 

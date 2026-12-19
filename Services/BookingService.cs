@@ -72,14 +72,15 @@ public class BookingService(
         int bookingId,
         CreateBookingInput input,
         int actorUserId,
-        bool isAdmin)
+        bool isAdmin,
+        int? expectedRevision = null)
     {
         Booking booking;
         await using (var transaction = await db.Database.BeginTransactionAsync())
         {
             try
             {
-                booking = await UpdateBookingInTransactionAsync(bookingId, input, actorUserId, isAdmin);
+                booking = await UpdateBookingInTransactionAsync(bookingId, input, actorUserId, isAdmin, expectedRevision);
                 await transaction.CommitAsync();
             }
             catch
@@ -98,23 +99,29 @@ public class BookingService(
         int bookingId,
         CreateBookingInput input,
         int actorUserId,
-        bool isAdmin)
+        bool isAdmin,
+        int? expectedRevision = null)
     {
         RequireTransaction();
         var actor = await EnsureCanBookAsync(actorUserId);
-        await AcquireAdvisoryLockAsync(2, bookingId);
+        await AcquireAdvisoryLockAsync(AdvisoryLockGroup.Booking, bookingId);
+        DetachTrackedBooking(bookingId);
 
         var booking = await db.Bookings
             .Include(b => b.BookingItems)
             .FirstOrDefaultAsync(b => b.Id == bookingId)
             ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
-        var bookingUser = await db.Users.FindAsync(booking.UserId)
+        var bookingUser = await db.Users.AsNoTracking().SingleOrDefaultAsync(u => u.Id == booking.UserId)
             ?? throw new GraphQLException("Владелец бронирования не найден");
 
         if (!isAdmin && booking.UserId != actorUserId)
             throw new GraphQLException("Вы не можете изменить чужое бронирование");
 
-        if (!isAdmin && booking.Status is not (BookingStatus.Pending or BookingStatus.Approved))
+        if (expectedRevision.HasValue)
+            EnsureRevision(booking, expectedRevision.Value,
+                "Бронирование изменилось пока вы его редактировали. Откройте актуальную версию бронирования и повторите сохранение.");
+
+        if (booking.Status is not (BookingStatus.Pending or BookingStatus.Approved))
             throw new GraphQLException("Изменить можно только ожидающее или одобренное бронирование");
 
         ValidateBookingInput(input);
@@ -135,7 +142,12 @@ public class BookingService(
         booking.WarningsJson = SerializeWarnings(allocation.Warnings);
         RecordBookingChange(booking, actor, before, equipment);
 
-        await db.SaveChangesAsync();
+        try { await db.SaveChangesAsync(); }
+        catch (DbUpdateConcurrencyException)
+        {
+            throw BookingChanged(
+                "Бронирование изменилось пока вы его редактировали. Откройте актуальную версию бронирования и повторите сохранение.");
+        }
         return await GetBookingEntityByIdAsync(booking.Id);
     }
 
@@ -201,25 +213,16 @@ public class BookingService(
         BookingEquipmentSnapshot[] Added, BookingEquipmentSnapshot[] Removed, BookingFieldChange[]? Fields);
 
     internal Task NotifyBookingCreatedAsync(Booking booking) =>
-        DispatchNotificationAsync(async (notifications, cancellationToken) =>
-        {
-            await notifications.NotifyAdminsNewBooking(booking, cancellationToken);
-            await notifications.NotifyUserBookingCreated(booking, cancellationToken);
-        });
+        DispatchNotificationAsync((notifications, cancellationToken) =>
+            notifications.NotifyBookingSubmittedAsync(booking, isUpdated: false, actorUserId: null, cancellationToken));
 
     internal Task NotifyBookingUpdatedAsync(Booking booking, int actorUserId) =>
-        DispatchNotificationAsync(async (notifications, cancellationToken) =>
-        {
-            await notifications.NotifyAdminsBookingUpdated(booking, cancellationToken);
-            await notifications.NotifyUserBookingUpdated(booking, actorUserId, cancellationToken);
-        });
+        DispatchNotificationAsync((notifications, cancellationToken) =>
+            notifications.NotifyBookingSubmittedAsync(booking, isUpdated: true, actorUserId, cancellationToken));
 
     private Task NotifyBookingStatusChangedAsync(Booking booking, BookingStatus oldStatus, int actorUserId) =>
-        DispatchNotificationAsync(async (notifications, cancellationToken) =>
-        {
-            await notifications.NotifyUserBookingStatusChanged(booking, oldStatus, cancellationToken);
-            await notifications.NotifyAdminsBookingDecided(booking, oldStatus, actorUserId, cancellationToken);
-        });
+        DispatchNotificationAsync((notifications, cancellationToken) =>
+            notifications.NotifyBookingDecisionAsync(booking, oldStatus, actorUserId, cancellationToken));
 
     // Telegram is slow or unreachable at times, so a request never waits for it: the queue
     // sends after the response. Without a queue (tests, tools) the messages are sent inline.
@@ -304,8 +307,13 @@ public class BookingService(
         int page = 1,
         string? search = null,
         BookingStatus? status = null,
-        bool oldestFirst = false) =>
-        GetBookingsPageAsync(FindBookingWithIncludes(), page, search, status, oldestFirst);
+        bool oldestFirst = false,
+        bool excludePending = false) =>
+        GetBookingsPageAsync(
+            excludePending && !status.HasValue
+                ? FindBookingWithIncludes().Where(b => b.Status != BookingStatus.Pending)
+                : FindBookingWithIncludes(),
+            page, search, status, oldestFirst);
 
     public Task<BookingPagePayload> GetBookingsPageByUserAsync(
         int userId,
@@ -442,28 +450,28 @@ public class BookingService(
 
     public async Task<Booking> ApproveBookingAsync(int bookingId, int expectedRevision, int actorUserId, string? adminComment = null)
     {
-        await using var transaction = await db.Database.BeginTransactionAsync();
-        await AcquireAdvisoryLockAsync(2, bookingId);
+        var oldStatus = await ExecuteBookingTransactionAsync(bookingId, async () =>
+        {
+            var booking = await db.Bookings.SingleOrDefaultAsync(b => b.Id == bookingId)
+                ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
 
-        var booking = await db.Bookings.FindAsync(bookingId)
-            ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
+            var actor = await RequireDecisionActorAsync(actorUserId, requireAdmin: true);
+            EnsureRevision(booking, expectedRevision);
 
-        var actor = await RequireDecisionActorAsync(actorUserId, requireAdmin: true);
-        EnsureRevision(booking, expectedRevision);
+            if (booking.Status != BookingStatus.Pending)
+                throw new GraphQLException("Бронирование недоступно для обработки");
 
-        if (booking.Status != BookingStatus.Pending)
-            throw new GraphQLException("Бронирование недоступно для обработки");
+            var before = GetHistoryValues(booking);
+            var previousStatus = booking.Status;
+            booking.Status = BookingStatus.Approved;
+            booking.Revision++;
+            if (!string.IsNullOrWhiteSpace(adminComment))
+                booking.AdminComment = adminComment;
 
-        var before = GetHistoryValues(booking);
-        var oldStatus = booking.Status;
-        booking.Status = BookingStatus.Approved;
-        booking.Revision++;
-        if (!string.IsNullOrWhiteSpace(adminComment))
-            booking.AdminComment = adminComment;
-
-        RecordBookingChange(booking, actor, before);
-        await db.SaveChangesAsync();
-        await transaction.CommitAsync();
+            RecordBookingChange(booking, actor, before);
+            await db.SaveChangesAsync();
+            return previousStatus;
+        });
         var updatedBooking = await GetBookingEntityByIdAsync(bookingId);
         await NotifyBookingStatusChangedAsync(updatedBooking, oldStatus, actorUserId);
 
@@ -472,25 +480,25 @@ public class BookingService(
 
     public async Task<Booking> CompleteBookingAsync(int bookingId, int expectedRevision, int actorUserId)
     {
-        await using var transaction = await db.Database.BeginTransactionAsync();
-        await AcquireAdvisoryLockAsync(2, bookingId);
+        var oldStatus = await ExecuteBookingTransactionAsync(bookingId, async () =>
+        {
+            var booking = await db.Bookings.SingleOrDefaultAsync(b => b.Id == bookingId)
+                ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
 
-        var booking = await db.Bookings.FindAsync(bookingId)
-            ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
+            var actor = await RequireDecisionActorAsync(actorUserId, requireAdmin: true);
+            EnsureRevision(booking, expectedRevision);
 
-        var actor = await RequireDecisionActorAsync(actorUserId, requireAdmin: true);
-        EnsureRevision(booking, expectedRevision);
+            if (booking.Status != BookingStatus.Approved)
+                throw new GraphQLException("Завершить можно только одобренное бронирование");
 
-        if (booking.Status != BookingStatus.Approved)
-            throw new GraphQLException("Завершить можно только одобренное бронирование");
-
-        var before = GetHistoryValues(booking);
-        var oldStatus = booking.Status;
-        booking.Status = BookingStatus.Completed;
-        booking.Revision++;
-        RecordBookingChange(booking, actor, before);
-        await db.SaveChangesAsync();
-        await transaction.CommitAsync();
+            var before = GetHistoryValues(booking);
+            var previousStatus = booking.Status;
+            booking.Status = BookingStatus.Completed;
+            booking.Revision++;
+            RecordBookingChange(booking, actor, before);
+            await db.SaveChangesAsync();
+            return previousStatus;
+        });
         var updatedBooking = await GetBookingEntityByIdAsync(bookingId);
         await NotifyBookingStatusChangedAsync(updatedBooking, oldStatus, actorUserId);
 
@@ -499,43 +507,41 @@ public class BookingService(
 
     public async Task<Booking> CancelBookingAsync(int bookingId, int userId, bool isAdmin, int expectedRevision, string? adminComment = null)
     {
-        await using var transaction = await db.Database.BeginTransactionAsync();
-        await AcquireAdvisoryLockAsync(2, bookingId);
+        var oldStatus = await ExecuteBookingTransactionAsync(bookingId, async () =>
+        {
+            var booking = await db.Bookings.SingleOrDefaultAsync(b => b.Id == bookingId)
+                ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
 
-        var booking = await db.Bookings
-            .Include(b => b.User)
-            .FirstOrDefaultAsync(b => b.Id == bookingId)
-            ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
+            var actor = await RequireDecisionActorAsync(userId, requireAdmin: isAdmin);
+            EnsureRevision(booking, expectedRevision);
+            var isOwner = booking.UserId == userId;
 
-        var actor = await RequireDecisionActorAsync(userId, requireAdmin: isAdmin);
-        EnsureRevision(booking, expectedRevision);
-        var isOwner = booking.UserId == userId;
+            if (!isAdmin && !isOwner)
+                throw new GraphQLException("Вы не можете отменить чужое бронирование");
 
-        if (!isAdmin && !isOwner)
-            throw new GraphQLException("Вы не можете отменить чужое бронирование");
+            if (booking.Status == BookingStatus.Cancelled)
+                throw new GraphQLException("Это бронирование уже отменено");
 
-        if (booking.Status == BookingStatus.Cancelled)
-            throw new GraphQLException("Это бронирование уже отменено");
+            var canCancelAsOwner =
+                isOwner &&
+                (booking.Status == BookingStatus.Pending || booking.Status == BookingStatus.Approved);
+            var canCancelAsAdmin = isAdmin && booking.Status == BookingStatus.Pending;
 
-        var canCancelAsOwner =
-            isOwner &&
-            (booking.Status == BookingStatus.Pending || booking.Status == BookingStatus.Approved);
-        var canCancelAsAdmin = isAdmin && booking.Status == BookingStatus.Pending;
+            if (!canCancelAsOwner && !canCancelAsAdmin)
+                throw new GraphQLException("Бронирование недоступно для обработки");
 
-        if (!canCancelAsOwner && !canCancelAsAdmin)
-            throw new GraphQLException("Бронирование недоступно для обработки");
+            var before = GetHistoryValues(booking);
+            var previousStatus = booking.Status;
+            booking.Status = BookingStatus.Cancelled;
+            booking.Revision++;
 
-        var before = GetHistoryValues(booking);
-        var oldStatus = booking.Status;
-        booking.Status = BookingStatus.Cancelled;
-        booking.Revision++;
+            if (isAdmin && !string.IsNullOrWhiteSpace(adminComment))
+                booking.AdminComment = adminComment;
 
-        if (isAdmin && !string.IsNullOrWhiteSpace(adminComment))
-            booking.AdminComment = adminComment;
-
-        RecordBookingChange(booking, actor, before);
-        await db.SaveChangesAsync();
-        await transaction.CommitAsync();
+            RecordBookingChange(booking, actor, before);
+            await db.SaveChangesAsync();
+            return previousStatus;
+        });
         var updatedBooking = await GetBookingEntityByIdAsync(bookingId);
         await NotifyBookingStatusChangedAsync(updatedBooking, oldStatus, userId);
 
@@ -543,40 +549,64 @@ public class BookingService(
     }
 
     // Removes the booking and its items for good, unlike cancellation which keeps the record.
-    public async Task<bool> DeleteBookingAsync(int bookingId, int expectedRevision, int actorUserId)
+    public Task<bool> DeleteBookingAsync(int bookingId, int expectedRevision, int actorUserId) =>
+        ExecuteBookingTransactionAsync(bookingId, async () =>
+        {
+            var booking = await db.Bookings
+                .Include(b => b.BookingItems)
+                .FirstOrDefaultAsync(b => b.Id == bookingId)
+                ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
+
+            await RequireDecisionActorAsync(actorUserId, requireAdmin: true);
+            EnsureRevision(booking, expectedRevision);
+
+            // A cart editing this booking would otherwise keep a draft that can never be saved.
+            var editingCarts = await db.Carts
+                .Include(c => c.Items)
+                .Where(c => c.EditingBookingId == bookingId)
+                .ToListAsync();
+            foreach (var cart in editingCarts)
+            {
+                db.CartItems.RemoveRange(cart.Items);
+                cart.Reason = "";
+                cart.StartTime = null;
+                cart.EndTime = null;
+                cart.Comment = null;
+                cart.EditingBookingId = null;
+                cart.EditingBookingRevision = null;
+                cart.UpdatedAt = DateTime.UtcNow;
+            }
+
+            db.BookingItems.RemoveRange(booking.BookingItems);
+            db.Bookings.Remove(booking);
+            await db.SaveChangesAsync();
+            return true;
+        });
+
+    private async Task<T> ExecuteBookingTransactionAsync<T>(int bookingId, Func<Task<T>> operation)
     {
         await using var transaction = await db.Database.BeginTransactionAsync();
-        await AcquireAdvisoryLockAsync(2, bookingId);
-
-        var booking = await db.Bookings
-            .Include(b => b.BookingItems)
-            .FirstOrDefaultAsync(b => b.Id == bookingId)
-            ?? throw new GraphQLException($"Бронирование с ID {bookingId} не найдено");
-
-        await RequireDecisionActorAsync(actorUserId, requireAdmin: true);
-        EnsureRevision(booking, expectedRevision);
-
-        // A cart editing this booking would otherwise keep a draft that can never be saved.
-        var editingCarts = await db.Carts
-            .Include(c => c.Items)
-            .Where(c => c.EditingBookingId == bookingId)
-            .ToListAsync();
-        foreach (var cart in editingCarts)
+        try
         {
-            db.CartItems.RemoveRange(cart.Items);
-            cart.Reason = "";
-            cart.StartTime = null;
-            cart.EndTime = null;
-            cart.Comment = null;
-            cart.EditingBookingId = null;
-            cart.UpdatedAt = DateTime.UtcNow;
-        }
+            await AcquireAdvisoryLockAsync(AdvisoryLockGroup.Booking, bookingId);
+            DetachTrackedBooking(bookingId);
 
-        db.BookingItems.RemoveRange(booking.BookingItems);
-        db.Bookings.Remove(booking);
-        await db.SaveChangesAsync();
-        await transaction.CommitAsync();
-        return true;
+            var result = await operation();
+            await transaction.CommitAsync();
+            return result;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            await transaction.RollbackAsync();
+            db.ChangeTracker.Clear();
+            throw BookingChanged();
+        }
+        catch
+        {
+            await transaction.RollbackAsync();
+            db.ChangeTracker.Clear();
+            throw;
+        }
     }
 
     public string GetWarningsJson(Booking booking)
@@ -596,12 +626,36 @@ public class BookingService(
         if ((input.StartTime - DateTime.UtcNow).TotalDays < 3)
             warnings["invalidDate"] = "Бронирование создается меньше чем за 3 дня";
 
-        var items = new List<BookingItem>();
-        foreach (var requestedItem in NormalizeRequestedEquipment(input.Equipment))
+        var normalized = NormalizeRequestedEquipment(input.Equipment);
+
+        // Lock every involved model in deterministic ascending order before reading availability.
+        foreach (var requestedItem in normalized)
+            await AcquireAdvisoryLockAsync(AdvisoryLockGroup.EquipmentModel, requestedItem.EqModelId);
+
+        var requestedModelIds = normalized.Select(r => r.EqModelId).ToArray();
+        var modelsById = await db.EqModels.AsNoTracking()
+            .Where(m => requestedModelIds.Contains(m.Id))
+            .ToDictionaryAsync(m => m.Id);
+
+        var allSelectedIds = normalized
+            .SelectMany(r => r.SelectedItemIds ?? [])
+            .Distinct()
+            .ToArray();
+        var selectedItemsById = await db.EqItems.AsNoTracking()
+            .Where(item => allSelectedIds.Contains(item.Id))
+            .ToDictionaryAsync(item => item.Id);
+
+        var availableSelectedIds = (await EquipmentAvailability.ForPeriod(
+                db.EqItems, input.StartTime, input.EndTime, excludedBookingId)
+            .Where(item => allSelectedIds.Contains(item.Id))
+            .Select(item => item.Id)
+            .ToListAsync()).ToHashSet();
+
+        var items = new List<BookingItem>(allSelectedIds.Length);
+        foreach (var requestedItem in normalized)
         {
-            await AcquireAdvisoryLockAsync(1, requestedItem.EqModelId);
-            var model = await db.EqModels.FindAsync(requestedItem.EqModelId)
-                ?? throw new GraphQLException($"Модель оборудования с ID {requestedItem.EqModelId} не найдена");
+            if (!modelsById.TryGetValue(requestedItem.EqModelId, out var model))
+                throw new GraphQLException($"Модель оборудования с ID {requestedItem.EqModelId} не найдена");
 
             var hasAccess = HasEquipmentAccess(owner.Role, model.Access);
             if (!isAdmin && !hasAccess && model.Access == EqAccess.Ronin)
@@ -612,17 +666,19 @@ public class BookingService(
                     $"Для оборудования {model.Name} требуется доступ «Основа»";
 
             var selectedIds = requestedItem.SelectedItemIds ?? [];
-            var selected = await db.EqItems.AsNoTracking()
-                .Where(item => item.EqModelId == model.Id && item.ArchivedAt == null &&
-                               selectedIds.Contains(item.Id))
-                .ToListAsync();
-            if (selected.Count != selectedIds.Count)
-                throw new GraphQLException($"Выбранный экземпляр не найден или не относится к модели {model.Name}");
+            var selected = new List<EqItem>(selectedIds.Count);
+            foreach (var selectedId in selectedIds)
+            {
+                if (!selectedItemsById.TryGetValue(selectedId, out var eqItem) || eqItem.EqModelId != model.Id)
+                    throw new GraphQLException($"Выбранный экземпляр не найден или не относится к модели {model.Name}");
+                selected.Add(eqItem);
+            }
 
-            var availableQuery = EquipmentAvailability.ForModel(
-                db.EqItems, model.Id, input.StartTime, input.EndTime, excludedBookingId);
-            var availableSelectedIds = await availableQuery
-                .Where(item => selectedIds.Contains(item.Id)).Select(item => item.Id).ToListAsync();
+            var archived = selected.FirstOrDefault(item => item.ArchivedAt != null);
+            if (archived is not null)
+                throw new GraphQLException(
+                    $"Экземпляр {archived.InventoryNumber} ({model.Name}) удалён из каталога и больше недоступен. Выберите другой инвентарный номер.");
+
             foreach (var selectedItem in selected)
             {
                 if (!selectedItem.Operable)
@@ -700,12 +756,21 @@ public class BookingService(
         return actor;
     }
 
-    private static void EnsureRevision(Booking booking, int expectedRevision)
+    private void DetachTrackedBooking(int bookingId)
+    {
+        foreach (var entry in db.ChangeTracker.Entries<Booking>()
+                     .Where(entry => entry.Entity.Id == bookingId).ToList())
+            entry.State = EntityState.Detached;
+    }
+
+    private static GraphQLException BookingChanged(
+        string message = "Бронирование изменилось. Обновите страницу и проверьте актуальные условия перед решением.") =>
+        new(ErrorBuilder.New().SetMessage(message).SetCode("BOOKING_CHANGED").Build());
+
+    private static void EnsureRevision(Booking booking, int expectedRevision, string? message = null)
     {
         if (expectedRevision < 1 || booking.Revision != expectedRevision)
-            throw new GraphQLException(ErrorBuilder.New()
-                .SetMessage("Бронирование изменилось. Обновите страницу и проверьте актуальные условия перед решением.")
-                .SetCode("BOOKING_CHANGED").Build());
+            throw message is null ? BookingChanged() : BookingChanged(message);
     }
 
     private static bool HasEquipmentAccess(UserRole role, EqAccess access)
@@ -763,11 +828,8 @@ public class BookingService(
         }
     }
 
-    private async Task AcquireAdvisoryLockAsync(int lockGroup, int entityId)
-    {
-        await db.Database.ExecuteSqlInterpolatedAsync(
-            $"SELECT pg_advisory_xact_lock({lockGroup}, {entityId})");
-    }
+    private Task AcquireAdvisoryLockAsync(AdvisoryLockGroup lockGroup, int entityId) =>
+        AdvisoryLocks.AcquireAsync(db, lockGroup, entityId, executeOnRelationalTestProvider: true);
 }
 
 public record CreateBookingInput(

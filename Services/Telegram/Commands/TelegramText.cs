@@ -44,7 +44,11 @@ public static class TelegramText
     {
         var author = string.IsNullOrWhiteSpace(authorName) ? "Администратор" : authorName.Trim();
         if (author.Length > 200)
-            author = author[..200] + "…";
+        {
+            var length = 200;
+            if (char.IsHighSurrogate(author[length - 1])) length--;
+            author = author[..length] + "…";
+        }
         var introduction = $"{prefix}📢 Объявление от {author}\n\n";
         var text = $"{introduction}{title}\n\n{body}{suffix}";
         return (text, [new MessageEntity

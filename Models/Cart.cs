@@ -11,6 +11,8 @@ public class Cart
     public DateTime? EndTime { get; set; }
     public string? Comment { get; set; }
     public int? EditingBookingId { get; set; }
+    public int? EditingBookingRevision { get; set; }
+    public int Revision { get; set; } = 1;
     public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
     public List<CartItem> Items { get; set; } = [];
 }

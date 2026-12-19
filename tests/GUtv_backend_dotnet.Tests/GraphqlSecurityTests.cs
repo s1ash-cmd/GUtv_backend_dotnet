@@ -54,6 +54,7 @@ public class GraphqlSecurityTests
         {
             ["EqItem"] = ["bookingItems"],
             ["EqModel"] = ["cartItems"],
+            ["EqPhoto"] = ["eqModel"],
             ["User"] = ["bookings", "cart"],
             ["BookingItem"] = ["booking"],
             ["Cart"] = ["user"],

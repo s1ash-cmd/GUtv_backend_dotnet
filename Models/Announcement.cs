@@ -21,6 +21,7 @@ public class AnnouncementDelivery
     public long ChatId { get; set; }
     public int Attempts { get; set; }
     public DateTime NextAttemptAt { get; set; }
+    public bool PhotoSent { get; set; }
     public DateTime? SentAt { get; set; }
     public bool Failed { get; set; }
     public string? LastError { get; set; }

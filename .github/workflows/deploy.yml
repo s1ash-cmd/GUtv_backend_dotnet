@@ -19,10 +19,10 @@ jobs:
     env:
       GIT_TERMINAL_PROMPT: "0"
     steps:
-      - name: Build and deploy on server
+      - name: Test, build, and deploy on server
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           export PATH=/usr/local/bin:/usr/bin:/bin
           exec 9>/opt/gutv/src/.deploy.lock
           flock -w 1800 9
@@ -30,7 +30,161 @@ jobs:
           test "$(git branch --show-current)" = master
           sudo -n -l /usr/bin/systemctl restart gutv-backend.service >/dev/null
           git pull --ff-only origin master
-          dotnet publish GUtv_backend_dotnet.csproj -c Release -o /opt/gutv/backend
+
+          # Verify tests pass before building or touching the live release.
+          dotnet test --configuration Release --verbosity minimal
+
+          stage_dir="$(mktemp -d /opt/gutv/.backend-release.XXXXXX)"
+          backup_dir="$(mktemp -d /opt/gutv/.backend-backup.XXXXXX)"
+          deploy_started=0
+          deploy_succeeded=0
+          rollback_in_progress=0
+          rollback_succeeded=0
+
+          cleanup() {
+            rm -rf "$stage_dir"
+            if [ "$deploy_started" -eq 0 ] || [ "$deploy_succeeded" -eq 1 ] || [ "$rollback_succeeded" -eq 1 ]; then
+              rm -rf "$backup_dir"
+            else
+              echo "Backup preserved for manual recovery at: $backup_dir" >&2
+            fi
+          }
+          trap cleanup EXIT
+
+          chmod 0755 "$stage_dir" "$backup_dir"
+
+          dotnet publish GUtv_backend_dotnet.csproj -c Release -o "$stage_dir"
+          chmod -R a+rX "$stage_dir"
+
+          # Exclude server-owned configs and media directories from both overwrite and deletion.
+          rsync_excludes=(
+            --exclude='appsettings.Production.json'
+            --exclude='appsettings.Local.json'
+            --exclude='.env*'
+            --exclude='avatars/'
+            --exclude='equipment-photos/'
+            --exclude='announcement-photos/'
+            --exclude='storage/'
+            --exclude='uploads/'
+          )
+
+          # Resolve mandatory HTTP /health endpoint URL before touching the live directory.
+          health_url="${BACKEND_HEALTH_URL:-}"
+          if [ -z "$health_url" ]; then
+            service_urls="$(systemctl show -p Environment --value gutv-backend.service 2>/dev/null | tr ' ' '\n' | sed -n 's/^ASPNETCORE_URLS=//p' | head -n1 || true)"
+            if [ -z "$service_urls" ]; then
+              env_file="$(systemctl show -p EnvironmentFiles --value gutv-backend.service 2>/dev/null | awk '{print $1}' | sed 's/^-//' || true)"
+              if [ -n "$env_file" ] && [ -r "$env_file" ]; then
+                service_urls="$(sed -n 's/^ASPNETCORE_URLS=//p' "$env_file" | head -n1 | tr -d '"' || true)"
+              fi
+            fi
+            first_url="${service_urls%%;*}"
+            if [ -n "$first_url" ]; then
+              local_url="$(printf '%s' "$first_url" | sed -E 's#://(0\.0\.0\.0|\*|\+|\[::\])#://127.0.0.1#')"
+              health_url="${local_url%/}/health"
+            else
+              health_url="http://127.0.0.1:5000/health"
+            fi
+          fi
+
+          wait_for_health() {
+            local attempt
+            for attempt in $(seq 1 15); do
+              if systemctl is-active --quiet gutv-backend.service && curl -fsS --max-time 3 "$health_url" >/dev/null; then
+                return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          rollback() {
+            if [ "$rollback_in_progress" -eq 1 ]; then
+              return 1
+            fi
+            rollback_in_progress=1
+            trap - ERR
+            set +e
+
+            echo "Backend deployment failed. Attempting automatic rollback from $backup_dir..." >&2
+            if [ -z "$(ls -A "$backup_dir" 2>/dev/null)" ]; then
+              echo "Rollback skipped: backup directory $backup_dir is empty." >&2
+              return 1
+            fi
+
+            local rollback_ok=1
+            if ! rsync -a --delete "${rsync_excludes[@]}" "$backup_dir/" /opt/gutv/backend/; then
+              echo "Rollback rsync failed! Backup preserved at: $backup_dir" >&2
+              rollback_ok=0
+            fi
+            if [ "$rollback_ok" -eq 1 ] && ! chmod 0755 /opt/gutv/backend; then
+              echo "Rollback chmod failed! Backup preserved at: $backup_dir" >&2
+              rollback_ok=0
+            fi
+            if [ "$rollback_ok" -eq 1 ] && ! sudo -n systemctl restart gutv-backend.service; then
+              echo "Rollback systemctl restart failed! Backup preserved at: $backup_dir" >&2
+              rollback_ok=0
+            fi
+            if [ "$rollback_ok" -eq 1 ] && ! wait_for_health; then
+              echo "Rolled-back backend failed health check ($health_url)! Backup preserved at: $backup_dir" >&2
+              rollback_ok=0
+            fi
+
+            if [ "$rollback_ok" -eq 1 ]; then
+              rollback_succeeded=1
+              echo "Rollback succeeded and previous backend release is healthy ($health_url)." >&2
+            else
+              echo "ROLLBACK INCOMPLETE. Manual recovery backup preserved at: $backup_dir" >&2
+              systemctl status --no-pager gutv-backend.service >&2 || true
+            fi
+            return 1
+          }
+
+          on_error() {
+            local exit_code=$?
+            trap - ERR
+            if [ "$deploy_started" -eq 1 ] && [ "$rollback_in_progress" -eq 0 ]; then
+              rollback || true
+            fi
+            exit "$exit_code"
+          }
+
+          on_signal() {
+            local sig="$1"
+            local code="$2"
+            trap - ERR
+            if [ "$rollback_in_progress" -eq 1 ]; then
+              trap - TERM INT HUP
+              echo "Received SIG${sig} during rollback. Preserving backup at: $backup_dir" >&2
+              exit "$code"
+            fi
+            echo "Received SIG${sig} during backend deployment." >&2
+            if [ "$deploy_started" -eq 1 ]; then
+              rollback || true
+            fi
+            trap - TERM INT HUP
+            exit "$code"
+          }
+
+          trap 'on_signal TERM 143' TERM
+          trap 'on_signal INT 130' INT
+          trap 'on_signal HUP 129' HUP
+
+          # Snapshot the currently deployed release for automatic rollback on any deployment failure.
+          if [ -d /opt/gutv/backend ]; then
+            rsync -a "${rsync_excludes[@]}" /opt/gutv/backend/ "$backup_dir/"
+          fi
+
+          # From this point any error or termination signal triggers rollback; backup is only
+          # removed after the new release or the restored release passes health checks.
+          deploy_started=1
+          trap on_error ERR
+
+          rsync -a --delete "${rsync_excludes[@]}" "$stage_dir/" /opt/gutv/backend/
+          chmod 0755 /opt/gutv/backend
           sudo -n systemctl restart gutv-backend.service
-          sleep 3
-          systemctl is-active --quiet gutv-backend.service
+          wait_for_health
+
+          deploy_succeeded=1
+          trap - ERR TERM INT HUP
+          exit 0

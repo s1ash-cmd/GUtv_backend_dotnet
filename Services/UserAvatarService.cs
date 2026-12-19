@@ -20,8 +20,7 @@ public class UserAvatarService(AppDbContext db, AvatarImageStore images)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(cancellationToken);
         // Serialize replacements across processes so a concurrent upload/removal cannot orphan a previous image.
-        if (db.Database.IsNpgsql())
-            await db.Database.ExecuteSqlInterpolatedAsync($"SELECT pg_advisory_xact_lock(6, {userId})", cancellationToken);
+        await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.UserAvatar, userId, cancellationToken);
 
         var user = await db.Users.FirstOrDefaultAsync(u => u.Id == userId, cancellationToken)
             ?? throw new GraphQLException("Пользователь не найден");

@@ -12,39 +12,33 @@ public class BookingQueries
     public Task<Booking> GetBookingById(
         int id,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         BookingService bookingService)
     {
         var httpUser = httpContextAccessor.HttpContext?.User;
-        var userId = equipmentService.GetRequiredUserId(httpUser);
-        var isAdmin = httpUser?.IsInRole("Admin") ?? false;
-        return bookingService.GetBookingByIdAsync(id, userId, isAdmin);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpUser);
+        return bookingService.GetBookingByIdAsync(id, userId, CurrentUserClaims.IsAdmin(httpUser));
     }
 
     [Authorize]
     public Task<List<BookingEquipmentChangePayload>> GetBookingEquipmentHistory(
         int id,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         BookingService bookingService)
     {
         var httpUser = httpContextAccessor.HttpContext?.User;
-        var userId = equipmentService.GetRequiredUserId(httpUser);
-        var isAdmin = httpUser?.IsInRole("Admin") ?? false;
-        return bookingService.GetBookingEquipmentHistoryAsync(id, userId, isAdmin);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpUser);
+        return bookingService.GetBookingEquipmentHistoryAsync(id, userId, CurrentUserClaims.IsAdmin(httpUser));
     }
 
     [Authorize]
     public Task<List<BookingChangePayload>> GetBookingHistory(
         int id,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         BookingService bookingService)
     {
         var httpUser = httpContextAccessor.HttpContext?.User;
-        var userId = equipmentService.GetRequiredUserId(httpUser);
-        var isAdmin = httpUser?.IsInRole("Admin") ?? false;
-        return bookingService.GetBookingHistoryAsync(id, userId, isAdmin);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpUser);
+        return bookingService.GetBookingHistoryAsync(id, userId, CurrentUserClaims.IsAdmin(httpUser));
     }
 
     private const string LegacyList =
@@ -70,8 +64,9 @@ public class BookingQueries
         int page = 1,
         string? search = null,
         BookingStatus? status = null,
-        bool oldestFirst = false) =>
-        bookingService.GetAllBookingsPageAsync(page, search, status, oldestFirst);
+        bool oldestFirst = false,
+        bool excludePending = false) =>
+        bookingService.GetAllBookingsPageAsync(page, search, status, oldestFirst, excludePending);
 
     [Authorize]
     public Task<List<CalendarBookingPayload>> GetCalendarBookings(
@@ -84,24 +79,22 @@ public class BookingQueries
     [GraphQLDeprecated(LegacyList)]
     public Task<List<Booking>> GetMyBookings(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         BookingService bookingService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return bookingService.GetBookingsByUserAsync(userId);
     }
 
     [Authorize]
     public Task<BookingPagePayload> GetMyBookingsPage(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         BookingService bookingService,
         int page = 1,
         string? search = null,
         BookingStatus? status = null,
         bool oldestFirst = false)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return bookingService.GetBookingsPageByUserAsync(userId, page, search, status, oldestFirst);
     }
 

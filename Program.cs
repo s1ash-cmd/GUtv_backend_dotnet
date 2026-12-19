@@ -83,6 +83,7 @@ builder.Services.AddScoped<AnnouncementService>();
 builder.Services.AddScoped<FeedbackService>();
 builder.Services.AddSingleton<FeedbackPhotoEncoder>();
 builder.Services.AddHostedService<FeedbackDraftCleanup>();
+builder.Services.AddHostedService<SessionCleanupWorker>();
 builder.Services.AddSingleton<RequestRateLimiter>();
 
 var botToken = builder.Configuration["BotConfiguration:BotToken"]
@@ -115,32 +116,17 @@ app.UseAuthorization();
 
 app.MapGutvGraphQL();
 
-app.MapGet("/avatars/{filename}", (string filename, AvatarImageStore images, HttpContext context) =>
+app.MapGet("/health", async (AppDbContext db, CancellationToken cancellationToken) =>
 {
-    var path = images.GetPath(filename);
-    if (path is null || !File.Exists(path)) return Results.NotFound();
-    context.Response.Headers.CacheControl = "public,max-age=31536000,immutable";
-    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    return Results.File(path, "image/webp");
+    var canConnect = await db.Database.CanConnectAsync(cancellationToken);
+    return canConnect
+        ? Results.Ok(new { status = "ok" })
+        : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 });
 
-app.MapGet("/equipment-photos/{filename}", (string filename, EquipmentImageStore images, HttpContext context) =>
-{
-    var path = images.GetPath(filename);
-    if (path is null || !File.Exists(path)) return Results.NotFound();
-    context.Response.Headers.CacheControl = "public,max-age=31536000,immutable";
-    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    return Results.File(path, "image/webp");
-});
-
-app.MapGet("/announcement-photos/{filename}", (string filename, AnnouncementImageStore images, HttpContext context) =>
-{
-    var path = images.GetPath(filename);
-    if (path is null || !File.Exists(path)) return Results.NotFound();
-    context.Response.Headers.CacheControl = "public,max-age=31536000,immutable";
-    context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-    return Results.File(path, "image/webp");
-});
+MapWebpImageEndpoint<AvatarImageStore>(app, "/avatars/{filename}");
+MapWebpImageEndpoint<EquipmentImageStore>(app, "/equipment-photos/{filename}");
+MapWebpImageEndpoint<AnnouncementImageStore>(app, "/announcement-photos/{filename}");
 
 using (var scope = app.Services.CreateScope())
 {
@@ -149,3 +135,25 @@ using (var scope = app.Services.CreateScope())
 }
 
 app.Run();
+
+static void MapWebpImageEndpoint<TStore>(WebApplication app, string pattern)
+    where TStore : ImageFileStore
+{
+    app.MapGet(pattern, (string filename, TStore images, HttpContext context) =>
+    {
+        var path = images.GetPath(filename);
+        if (path is null) return Results.NotFound();
+
+        try
+        {
+            var stream = File.OpenRead(path);
+            context.Response.Headers.CacheControl = "public,max-age=31536000,immutable";
+            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
+            return Results.File(stream, "image/webp");
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return Results.NotFound();
+        }
+    });
+}

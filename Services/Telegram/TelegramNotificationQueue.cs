@@ -21,8 +21,22 @@ public sealed class TelegramNotificationQueue(
                 SingleReader = true
             });
 
-    public void Enqueue(Func<TelegramNotificationService, CancellationToken, Task> send) =>
+    private long _lastOverflowWarningTicks;
+
+    public void Enqueue(Func<TelegramNotificationService, CancellationToken, Task> send)
+    {
+        if (jobs.Reader.Count >= Capacity)
+        {
+            var now = Environment.TickCount64;
+            var previous = Interlocked.Read(ref _lastOverflowWarningTicks);
+            if (now - previous > 30_000 &&
+                Interlocked.CompareExchange(ref _lastOverflowWarningTicks, now, previous) == previous)
+            {
+                logger.LogWarning("Telegram notification queue reached capacity ({Capacity}); oldest pending notifications are being dropped", Capacity);
+            }
+        }
         jobs.Writer.TryWrite(send);
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {

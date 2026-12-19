@@ -48,7 +48,7 @@ public class EquipmentPhotoTests
         await Assert.ThrowsAsync<GraphQLException>(async () => await fixture.Service.UploadAsync(999, await PhotoAsync()));
         await Assert.ThrowsAsync<GraphQLException>(() => fixture.Service.UploadAsync(1, "not an image"));
         Assert.Empty(await fixture.Db.EqPhotos.ToListAsync());
-        Assert.Empty(Directory.GetFiles(fixture.Directory));
+        Assert.True(!Directory.Exists(fixture.Directory) || Directory.GetFiles(fixture.Directory).Length == 0);
         Assert.Null(fixture.Store.GetPath("../../secret.webp"));
     }
 

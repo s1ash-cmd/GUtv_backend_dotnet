@@ -12,34 +12,34 @@ public class BookingMutations
     public Task<Booking> CreateBooking(
         CreateBookingInput input,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         BookingService bookingService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return bookingService.CreateBookingAsync(input, userId);
     }
 
     [Authorize]
     public Task<Booking> CreateBookingFromCart(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
-        CartService cartService)
+        CartService cartService,
+        int? expectedCartRevision = null)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
-        return cartService.CreateBookingFromCartAsync(userId);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        return cartService.CreateBookingFromCartAsync(userId, expectedCartRevision);
     }
 
     [Authorize]
     public Task<Booking> UpdateBookingFromCart(
         int bookingId,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
-        CartService cartService)
+        CartService cartService,
+        int? expectedRevision = null,
+        int? expectedCartRevision = null)
     {
         var httpUser = httpContextAccessor.HttpContext?.User;
-        var userId = equipmentService.GetRequiredUserId(httpUser);
-        var isAdmin = httpUser?.IsInRole("Admin") ?? false;
-        return cartService.UpdateBookingFromCartAsync(userId, bookingId, isAdmin);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpUser);
+        return cartService.UpdateBookingFromCartAsync(
+            userId, bookingId, CurrentUserClaims.IsAdmin(httpUser), expectedRevision, expectedCartRevision);
     }
 
     [Authorize(Roles = ["Admin"])]
@@ -48,11 +48,10 @@ public class BookingMutations
         int expectedRevision,
         string? adminComment,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService,
         BookingService bookingService)
     {
-        var admin = await GetCurrentUserAsync(httpContextAccessor, equipmentService, userService);
+        var admin = await GetCurrentUserAsync(httpContextAccessor, userService);
         return await bookingService.ApproveBookingAsync(
             bookingId,
             expectedRevision,
@@ -66,11 +65,10 @@ public class BookingMutations
         int expectedRevision,
         string? adminComment,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService,
         BookingService bookingService)
     {
-        var admin = await GetCurrentUserAsync(httpContextAccessor, equipmentService, userService);
+        var admin = await GetCurrentUserAsync(httpContextAccessor, userService);
         return await bookingService.CancelBookingAsync(
             bookingId,
             admin.Id,
@@ -84,20 +82,18 @@ public class BookingMutations
         int id,
         int expectedRevision,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         BookingService bookingService) =>
         bookingService.CompleteBookingAsync(id, expectedRevision,
-            equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User));
+            CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User));
 
     [Authorize(Roles = ["Admin"])]
     public Task<bool> DeleteBooking(
         int id,
         int expectedRevision,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         BookingService bookingService) =>
         bookingService.DeleteBookingAsync(id, expectedRevision,
-            equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User));
+            CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User));
 
     [Authorize]
     public async Task<Booking> CancelBooking(
@@ -105,13 +101,12 @@ public class BookingMutations
         int expectedRevision,
         string? adminComment,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService,
         BookingService bookingService)
     {
         var httpUser = httpContextAccessor.HttpContext?.User;
-        var userId = equipmentService.GetRequiredUserId(httpUser);
-        var isAdmin = httpUser?.IsInRole("Admin") ?? false;
+        var userId = CurrentUserClaims.GetRequiredUserId(httpUser);
+        var isAdmin = CurrentUserClaims.IsAdmin(httpUser);
         var admin = isAdmin
             ? await userService.GetByIdAsync(userId)
                 ?? throw new GraphQLException("Пользователь не найден")
@@ -129,10 +124,9 @@ public class BookingMutations
 
     private static async Task<User> GetCurrentUserAsync(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return await userService.GetByIdAsync(userId)
             ?? throw new GraphQLException("Пользователь не найден");
     }

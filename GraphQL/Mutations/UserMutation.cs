@@ -70,10 +70,10 @@ public class UserMutation
 
     [Authorize]
     public Task<bool> ChangePassword(string currentPassword, string newPassword, [Service] PasswordService passwords,
-        IHttpContextAccessor context, EquipmentService equipment, RequestRateLimiter limiter)
+        IHttpContextAccessor context, RequestRateLimiter limiter)
     {
         var principal = context.HttpContext?.User;
-        var userId = equipment.GetRequiredUserId(principal);
+        var userId = CurrentUserClaims.GetRequiredUserId(principal);
         limiter.Acquire(RateLimitPolicy.PasswordChangesPerUser, userId.ToString());
         return passwords.ChangeAsync(userId, UserSessionService.GetRequiredSessionId(principal), currentPassword, newPassword);
     }
@@ -104,10 +104,10 @@ public class UserMutation
 
     [Authorize]
     public async Task<bool> Logout(IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService, UserSessionService sessionService)
+        UserSessionService sessionService)
     {
         var principal = httpContextAccessor.HttpContext?.User;
-        var userId = equipmentService.GetRequiredUserId(principal);
+        var userId = CurrentUserClaims.GetRequiredUserId(principal);
         var revoked = await sessionService.RevokeAsync(userId, UserSessionService.GetRequiredSessionId(principal));
         RefreshTokenCookie.Clear(httpContextAccessor.HttpContext);
         return revoked;
@@ -115,17 +115,17 @@ public class UserMutation
 
     [Authorize]
     public Task<bool> RevokeMySession(Guid sessionId, IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService, UserSessionService sessionService)
+        UserSessionService sessionService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return sessionService.RevokeAsync(userId, sessionId);
     }
 
     [Authorize]
     public async Task<bool> LogoutAll(IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService, UserSessionService sessionService)
+        UserSessionService sessionService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         var revoked = await sessionService.RevokeAllAsync(userId);
         RefreshTokenCookie.Clear(httpContextAccessor.HttpContext);
         return revoked;
@@ -142,10 +142,9 @@ public class UserMutation
         int userId,
         UserRole role,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService)
     {
-        var currentUserId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var currentUserId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         if (currentUserId == userId)
             throw new GraphQLException("Нельзя изменять собственную роль через админскую операцию");
 
@@ -157,11 +156,10 @@ public class UserMutation
         int userId,
         bool banned,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService,
         string? reason = null)
     {
-        var currentUserId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var currentUserId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         if (currentUserId == userId)
             throw new GraphQLException("Нельзя изменять собственный статус через админскую операцию");
 
@@ -171,10 +169,9 @@ public class UserMutation
     [Authorize]
     public async Task<TelegramLinkPayload> GenerateMyTelegramLinkCode(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         var code = await userService.GenerateTelegramLinkCode(userId);
         return new TelegramLinkPayload(code);
     }
@@ -182,10 +179,9 @@ public class UserMutation
     [Authorize]
     public async Task<bool> UnlinkMyTelegram(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return await userService.UnlinkTelegram(userId);
     }
 
@@ -193,12 +189,11 @@ public class UserMutation
     public Task<User> UploadMyAvatar(
         string imageBase64,
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserAvatarService avatarService,
         RequestRateLimiter rateLimiter,
         CancellationToken cancellationToken)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         rateLimiter.Acquire(RateLimitPolicy.AvatarUploadPerUser, userId.ToString());
         return avatarService.UploadAsync(userId, imageBase64, cancellationToken);
     }
@@ -206,21 +201,19 @@ public class UserMutation
     [Authorize]
     public Task<User> RemoveMyAvatar(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserAvatarService avatarService,
         CancellationToken cancellationToken)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return avatarService.RemoveAsync(userId, cancellationToken);
     }
 
     [Authorize]
     public async Task<User> RegenerateMyAvatar(
         IHttpContextAccessor httpContextAccessor,
-        EquipmentService equipmentService,
         UserService userService)
     {
-        var userId = equipmentService.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
         return await userService.RegenerateAvatarSeedAsync(userId);
     }
 }
