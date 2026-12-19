@@ -74,6 +74,31 @@ public class BookingAllocationTests
     }
 
     [Fact]
+    public async Task CatalogCountsFreeItemsForTheWholePeriodAndExcludesOnlyTheViewersEdit()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var service = new EquipmentService(fixture.Db);
+        var booking = await fixture.Bookings.CreateBookingAsync(Input(new CreateBookingEquipmentInput(1, 1, [1])), 1);
+        await fixture.Carts.PrepareBookingEditAsync(1, booking.Id, false);
+        fixture.Db.EqModels.Add(new EqModel { Id = 2, Name = "Sound" });
+        fixture.Db.EqItems.AddRange(
+            new EqItem { Id = 3, EqModelId = 2, InventoryNumber = "MIC-1", Operable = false },
+            new EqItem { Id = 4, EqModelId = 2, InventoryNumber = "MIC-2", ArchivedAt = Start },
+            new EqItem { Id = 5, EqModelId = 2, InventoryNumber = "MIC-3" });
+        await fixture.Db.SaveChangesAsync();
+
+        var end = Start.AddDays(2);
+        var counts = await service.GetAvailabilityCountsAsync(Start.AddDays(-1), end, null);
+        Assert.Equal(2, counts.Count);
+        Assert.Contains(new EquipmentAvailabilityCount(1, 1), counts);
+        Assert.Contains(new EquipmentAvailabilityCount(2, 1), counts);
+        Assert.Contains(new EquipmentAvailabilityCount(1, 2), await service.GetAvailabilityCountsAsync(Start, end, 1));
+        Assert.Contains(new EquipmentAvailabilityCount(1, 1), await service.GetAvailabilityCountsAsync(Start, end, 2));
+        Assert.Contains(new EquipmentAvailabilityCount(1, 2), await service.GetAvailabilityCountsAsync(Start.AddHours(2), end, null));
+        await Assert.ThrowsAsync<GraphQLException>(() => service.GetAvailabilityCountsAsync(Start, Start, null));
+    }
+
+    [Fact]
     public async Task MultipleInventoryNumbersAreBookedExactlyAsSelected()
     {
         await using var fixture = await Fixture.CreateAsync();

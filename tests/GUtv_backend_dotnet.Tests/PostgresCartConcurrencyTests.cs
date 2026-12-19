@@ -126,6 +126,7 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
             .AddMutationType<Mutation>()
             .AddTypeExtension<UserQueries>()
             .AddTypeExtension<UserMutation>()
+            .AddTypeExtension<EquipmentQueries>()
             .AddTypeExtension<CartQueries>()
             .AddTypeExtension<CartMutations>()
             .AddTypeExtension<BookingQueries>()
@@ -165,6 +166,24 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
         await admin.OpenAsync();
         await using var drop = new NpgsqlCommand($"DROP DATABASE IF EXISTS \"{databaseName}\" WITH (FORCE)", admin);
         await drop.ExecuteNonQueryAsync();
+    }
+
+    [PostgresFact]
+    public async Task CatalogReturnsCountsForGuestsAndSignedInUsersViaGraphQL()
+    {
+        const string query = """
+            query EquipmentAvailabilityCounts($start: DateTime!, $end: DateTime!) {
+              equipmentAvailabilityCounts(start: $start, end: $end) { modelId count }
+            }
+            """;
+        var start = new DateTime(2030, 6, 15, 9, 0, 0, DateTimeKind.Utc);
+        foreach (var token in new string?[] { null, await LoginAsync("owner") })
+        {
+            var result = await GraphqlAsync(query, new { start, end = start.AddDays(1) }, token);
+            Assert.False(result.TryGetProperty("errors", out _), result.ToString());
+            var rows = result.GetProperty("data").GetProperty("equipmentAvailabilityCounts").EnumerateArray();
+            Assert.Equal(new[] { 1, 2 }, rows.Select(row => row.GetProperty("count").GetInt32()).Order().ToArray());
+        }
     }
 
     [PostgresFact]

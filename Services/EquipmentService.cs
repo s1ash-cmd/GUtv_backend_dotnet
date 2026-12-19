@@ -6,6 +6,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace GUtv_backend_dotnet.Services;
 
+public record EquipmentAvailabilityCount(int ModelId, int Count);
+
 public class EquipmentService(AppDbContext db, EquipmentImageStore? images = null)
 {
     public const int MaxInitialItemCount = 100;
@@ -346,6 +348,22 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
             .ToListAsync();
 
         return items;
+    }
+
+    public async Task<List<EquipmentAvailabilityCount>> GetAvailabilityCountsAsync(
+        DateTime start, DateTime end, int? userId)
+    {
+        if (start >= end)
+            throw new GraphQLException("Дата начала должна быть раньше даты окончания");
+
+        var editingId = userId.HasValue
+            ? await db.Carts.Where(cart => cart.UserId == userId.Value)
+                .Select(cart => cart.EditingBookingId).FirstOrDefaultAsync()
+            : null;
+        return await EquipmentAvailability.ForPeriod(db.EqItems, start, end, editingId)
+            .GroupBy(item => item.EqModelId)
+            .Select(group => new EquipmentAvailabilityCount(group.Key, group.Count()))
+            .ToListAsync();
     }
 
     public async Task<List<EqItem>> GetAvailableItemsByModelAsync(int eqModelId, DateTime start, DateTime end)

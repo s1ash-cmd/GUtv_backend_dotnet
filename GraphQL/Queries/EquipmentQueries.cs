@@ -35,6 +35,18 @@ public class EquipmentQueries
         return equipmentService.GetAvailableToUserAsync(userId);
     }
 
+    public Task<List<EquipmentAvailabilityCount>> GetEquipmentAvailabilityCounts(
+        DateTime start,
+        DateTime end,
+        ClaimsPrincipal claimsPrincipal,
+        EquipmentService equipmentService)
+    {
+        int? userId = claimsPrincipal.Identity?.IsAuthenticated == true
+            ? CurrentUserClaims.GetRequiredUserId(claimsPrincipal)
+            : null;
+        return equipmentService.GetAvailabilityCountsAsync(start, end, userId);
+    }
+
     public Task<List<EqItem>> GetAvailableEquipmentItemsByModel(
         int modelId,
         DateTime start,
