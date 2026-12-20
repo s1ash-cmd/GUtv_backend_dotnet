@@ -2,6 +2,7 @@ namespace GUtv_backend_dotnet.Models;
 
 public sealed record AdminDashboardBooking(
     int Id,
+    int Revision,
     string Reason,
     DateTime StartTime,
     DateTime EndTime,
@@ -27,6 +28,7 @@ public sealed record AdminDashboardSummary(
     DateTime GeneratedAt,
     int PendingBookingsCount,
     int OverdueBookingsCount,
+    int OldOverdueBookingsCount,
     int ActiveBookingsCount,
     int TodayPickupsCount,
     int TodayReturnsCount,

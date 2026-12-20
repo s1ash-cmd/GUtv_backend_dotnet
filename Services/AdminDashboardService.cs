@@ -11,6 +11,7 @@ public sealed class AdminDashboardService(AppDbContext db)
     private const int OverdueLimit = 8;
     private const int ScheduleLimit = 12;
     private const int FeedbackLimit = 6;
+    public const int OldOverdueThresholdDays = 7;
 
     private static readonly TimeZoneInfo StudioTimeZone =
         TimeZoneInfo.FindSystemTimeZoneById("Europe/Moscow");
@@ -28,6 +29,8 @@ public sealed class AdminDashboardService(AppDbContext db)
         var bookings = db.Bookings.AsNoTracking();
         var pendingQuery = bookings.Where(b => b.Status == BookingStatus.Pending);
         var overdueQuery = bookings.Where(b => b.Status == BookingStatus.Approved && b.EndTime < nowUtc);
+        var oldOverdueCutoffUtc = nowUtc.AddDays(-OldOverdueThresholdDays);
+        var oldOverdueQuery = bookings.Where(b => b.Status == BookingStatus.Approved && b.EndTime < oldOverdueCutoffUtc);
         var activeQuery = bookings.Where(b =>
             b.Status == BookingStatus.Approved && b.StartTime <= nowUtc && b.EndTime >= nowUtc);
         var todayPickupsQuery = bookings.Where(b =>
@@ -41,6 +44,7 @@ public sealed class AdminDashboardService(AppDbContext db)
 
         var pendingBookingsCount = await pendingQuery.CountAsync(cancellationToken);
         var overdueBookingsCount = await overdueQuery.CountAsync(cancellationToken);
+        var oldOverdueBookingsCount = await oldOverdueQuery.CountAsync(cancellationToken);
         var activeBookingsCount = await activeQuery.CountAsync(cancellationToken);
         var todayPickupsCount = await todayPickupsQuery.CountAsync(cancellationToken);
         var todayReturnsCount = await todayReturnsQuery.CountAsync(cancellationToken);
@@ -71,8 +75,8 @@ public sealed class AdminDashboardService(AppDbContext db)
 
         var overdueBookings = await ProjectBookingsAsync(
             overdueQuery
-                .OrderBy(b => b.EndTime)
-                .ThenBy(b => b.Id)
+                .OrderByDescending(b => b.EndTime)
+                .ThenByDescending(b => b.Id)
                 .Take(OverdueLimit),
             cancellationToken);
 
@@ -104,6 +108,7 @@ public sealed class AdminDashboardService(AppDbContext db)
             nowUtc,
             pendingBookingsCount,
             overdueBookingsCount,
+            oldOverdueBookingsCount,
             activeBookingsCount,
             todayPickupsCount,
             todayReturnsCount,
@@ -128,6 +133,7 @@ public sealed class AdminDashboardService(AppDbContext db)
             .Select(b => new
             {
                 b.Id,
+                b.Revision,
                 b.Reason,
                 b.StartTime,
                 b.EndTime,
@@ -144,6 +150,7 @@ public sealed class AdminDashboardService(AppDbContext db)
 
         return rows.Select(row => new AdminDashboardBooking(
             row.Id,
+            row.Revision,
             row.Reason,
             row.StartTime,
             row.EndTime,

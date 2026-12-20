@@ -559,6 +559,61 @@ public class BookingService(
         return updatedBooking;
     }
 
+    public async Task<int> CompleteOverdueBookingsAsync(DateTime before, int actorUserId)
+    {
+        var cutoffUtc = DateTime.SpecifyKind(
+            before.Kind == DateTimeKind.Unspecified ? before : before.ToUniversalTime(),
+            DateTimeKind.Utc);
+        var nowUtc = DateTime.UtcNow;
+        if (cutoffUtc > nowUtc)
+            cutoffUtc = nowUtc;
+
+        var actor = await RequireDecisionActorAsync(actorUserId, requireAdmin: true);
+        var candidateIds = await db.Bookings.AsNoTracking()
+            .Where(b => b.Status == BookingStatus.Approved && b.EndTime < cutoffUtc)
+            .OrderBy(b => b.Id)
+            .Select(b => b.Id)
+            .ToListAsync();
+
+        if (candidateIds.Count == 0)
+            return 0;
+
+        var completedCount = 0;
+        await using var transaction = await db.Database.BeginTransactionAsync();
+        try
+        {
+            foreach (var bookingId in candidateIds)
+                await AcquireAdvisoryLockAsync(AdvisoryLockGroup.Booking, bookingId);
+
+            db.ChangeTracker.Clear();
+            var bookings = await db.Bookings
+                .Where(b => candidateIds.Contains(b.Id) && b.Status == BookingStatus.Approved && b.EndTime < cutoffUtc)
+                .OrderBy(b => b.Id)
+                .ToListAsync();
+
+            foreach (var booking in bookings)
+            {
+                var beforeValues = GetHistoryValues(booking);
+                booking.Status = BookingStatus.Completed;
+                booking.Revision++;
+                RecordBookingChange(booking, actor, beforeValues);
+                completedCount++;
+            }
+
+            if (completedCount > 0)
+                await db.SaveChangesAsync();
+
+            await transaction.CommitAsync();
+            return completedCount;
+        }
+        catch
+        {
+            await transaction.RollbackAsync();
+            db.ChangeTracker.Clear();
+            throw;
+        }
+    }
+
     public async Task<Booking> CancelBookingAsync(int bookingId, int userId, bool isAdmin, int expectedRevision, string? adminComment = null)
     {
         var oldStatus = await ExecuteBookingTransactionAsync(bookingId, async () =>

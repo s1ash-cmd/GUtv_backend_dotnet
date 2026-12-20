@@ -36,6 +36,15 @@ public class AdminDashboardTests
         db.EqItems.AddRange(cam1, cam2, archived, mic1);
         await db.SaveChangesAsync();
 
+        var oldOverdue = new Booking
+        {
+            UserId = alice.Id,
+            Reason = "Старый архивный репортаж",
+            Status = BookingStatus.Approved,
+            StartTime = nowUtc.AddDays(-20),
+            EndTime = nowUtc.AddDays(-18),
+            WarningsJson = "{}",
+        };
         var overdue = new Booking
         {
             UserId = alice.Id,
@@ -105,7 +114,7 @@ public class AdminDashboardTests
             EndTime = nowUtc.AddHours(2),
             WarningsJson = "{}",
         };
-        db.Bookings.AddRange(overdue, activeToday, upcomingToday, pendingLater, pendingSooner, completed, cancelled);
+        db.Bookings.AddRange(oldOverdue, overdue, activeToday, upcomingToday, pendingLater, pendingSooner, completed, cancelled);
 
         db.Feedbacks.AddRange(
             new Feedback
@@ -144,7 +153,8 @@ public class AdminDashboardTests
 
         Assert.Equal(nowUtc, summary.GeneratedAt);
         Assert.Equal(2, summary.PendingBookingsCount);
-        Assert.Equal(1, summary.OverdueBookingsCount);
+        Assert.Equal(2, summary.OverdueBookingsCount);
+        Assert.Equal(1, summary.OldOverdueBookingsCount);
         Assert.Equal(1, summary.ActiveBookingsCount);
         Assert.Equal(2, summary.TodayPickupsCount);
         Assert.Equal(2, summary.TodayReturnsCount);
@@ -164,10 +174,10 @@ public class AdminDashboardTests
         Assert.True(summary.PendingBookings[0].HasWarnings);
         Assert.False(summary.PendingBookings[1].HasWarnings);
 
-        // Overdue contains only overdue approved booking with its equipment count.
-        var overdueItem = Assert.Single(summary.OverdueBookings);
-        Assert.Equal(overdue.Id, overdueItem.Id);
-        Assert.Equal(1, overdueItem.EquipmentCount);
+        // Overdue is ordered newest-first (most recent missed return at the top), preserving revision and equipment count.
+        Assert.Equal([overdue.Id, oldOverdue.Id], summary.OverdueBookings.Select(b => b.Id).ToArray());
+        Assert.Equal(1, summary.OverdueBookings[0].EquipmentCount);
+        Assert.Equal(overdue.Revision, summary.OverdueBookings[0].Revision);
 
         // Today schedule contains all approved bookings starting or ending today MSK, ordered by StartTime.
         Assert.Equal([overdue.Id, activeToday.Id, upcomingToday.Id], summary.TodaySchedule.Select(b => b.Id).ToArray());

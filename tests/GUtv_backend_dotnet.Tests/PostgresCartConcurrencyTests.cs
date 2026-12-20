@@ -864,6 +864,7 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
               adminDashboardSummary {
                 pendingBookingsCount
                 overdueBookingsCount
+                oldOverdueBookingsCount
                 activeBookingsCount
                 todayPickupsCount
                 todayReturnsCount
@@ -874,9 +875,9 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
                 inoperableUnitsCount
                 totalUsersCount
                 bannedUsersCount
-                pendingBookings { id reason equipmentCount hasWarnings userName }
-                overdueBookings { id reason }
-                todaySchedule { id reason }
+                pendingBookings { id revision reason equipmentCount hasWarnings userName }
+                overdueBookings { id revision reason }
+                todaySchedule { id revision reason }
                 openFeedback { id subject status authorName }
               }
             }
@@ -919,6 +920,15 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
                 new Booking
                 {
                     UserId = owner.Id,
+                    Reason = "Old Archived Shoot",
+                    Status = BookingStatus.Approved,
+                    StartTime = now.AddDays(-25),
+                    EndTime = now.AddDays(-20),
+                    WarningsJson = "{}",
+                },
+                new Booking
+                {
+                    UserId = owner.Id,
                     Reason = "Overdue Shoot",
                     Status = BookingStatus.Approved,
                     StartTime = now.AddDays(-2),
@@ -944,15 +954,36 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
 
         var summary = adminRes.GetProperty("data").GetProperty("adminDashboardSummary");
         Assert.Equal(1, summary.GetProperty("pendingBookingsCount").GetInt32());
-        Assert.Equal(1, summary.GetProperty("overdueBookingsCount").GetInt32());
+        Assert.Equal(2, summary.GetProperty("overdueBookingsCount").GetInt32());
+        Assert.Equal(1, summary.GetProperty("oldOverdueBookingsCount").GetInt32());
         Assert.Equal(1, summary.GetProperty("newFeedbackCount").GetInt32());
         Assert.Equal(2, summary.GetProperty("equipmentModelsCount").GetInt32());
         Assert.Equal(3, summary.GetProperty("equipmentUnitsCount").GetInt32());
         Assert.Equal(2, summary.GetProperty("totalUsersCount").GetInt32());
         Assert.Equal("Pending Shoot", summary.GetProperty("pendingBookings")[0].GetProperty("reason").GetString());
         Assert.True(summary.GetProperty("pendingBookings")[0].GetProperty("hasWarnings").GetBoolean());
+        // Most recent overdue comes first.
         Assert.Equal("Overdue Shoot", summary.GetProperty("overdueBookings")[0].GetProperty("reason").GetString());
+        Assert.Equal("Old Archived Shoot", summary.GetProperty("overdueBookings")[1].GetProperty("reason").GetString());
         Assert.Equal("Broken tripod", summary.GetProperty("openFeedback")[0].GetProperty("subject").GetString());
+
+        // Non-admin cannot bulk-complete overdue bookings.
+        var bulkMutation = "mutation($before: DateTime!) { completeOverdueBookings(before: $before) }";
+        var cutoff = now.AddDays(-7).ToString("O");
+        var userBulk = await GraphqlAsync(bulkMutation, new { before = cutoff }, userToken);
+        AssertErrorCode(userBulk, "AUTH_NOT_AUTHORIZED");
+
+        // Admin bulk-completes only bookings older than 7 days, leaving recent overdue intact.
+        var adminBulk = await GraphqlAsync(bulkMutation, new { before = cutoff }, adminToken);
+        Assert.False(adminBulk.TryGetProperty("errors", out _), adminBulk.ToString());
+        Assert.Equal(1, adminBulk.GetProperty("data").GetProperty("completeOverdueBookings").GetInt32());
+
+        var afterRes = await GraphqlAsync(query, token: adminToken);
+        Assert.False(afterRes.TryGetProperty("errors", out _), afterRes.ToString());
+        var afterSummary = afterRes.GetProperty("data").GetProperty("adminDashboardSummary");
+        Assert.Equal(1, afterSummary.GetProperty("overdueBookingsCount").GetInt32());
+        Assert.Equal(0, afterSummary.GetProperty("oldOverdueBookingsCount").GetInt32());
+        Assert.Equal("Overdue Shoot", afterSummary.GetProperty("overdueBookings")[0].GetProperty("reason").GetString());
     }
 
     private async Task<string> LoginAsync(string login)

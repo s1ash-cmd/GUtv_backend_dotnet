@@ -87,6 +87,15 @@ public class BookingMutations
             CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User));
 
     [Authorize(Roles = ["Admin"])]
+    public Task<int> CompleteOverdueBookings(
+        DateTime before,
+        IHttpContextAccessor httpContextAccessor,
+        BookingService bookingService) =>
+        bookingService.CompleteOverdueBookingsAsync(
+            before,
+            CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User));
+
+    [Authorize(Roles = ["Admin"])]
     public Task<bool> DeleteBooking(
         int id,
         int expectedRevision,
