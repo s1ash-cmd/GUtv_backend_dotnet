@@ -40,6 +40,7 @@ public static class GraphQLSetup
             .AddTypeExtension<AnnouncementMutations>()
             .AddTypeExtension<FeedbackQueries>()
             .AddTypeExtension<FeedbackMutations>()
+            .AddTypeExtension<AdminDashboardQueries>()
             .AddSorting()
             .AddAuthorization()
             .AddMaxExecutionDepthRule(MaxExecutionDepth)
@@ -50,6 +51,8 @@ public static class GraphQLSetup
         var isDevelopment = app.Environment.IsDevelopment();
         var options = new GraphQLServerOptions { EnableSchemaRequests = isDevelopment };
         options.Tool.Enable = isDevelopment;
+        // Serve Nitro from embedded package assets instead of proxying ChilliCream's CDN.
+        options.Tool.ServeMode = GraphQLToolServeMode.Embedded;
         app.MapGraphQL().WithOptions(options);
     }
 }

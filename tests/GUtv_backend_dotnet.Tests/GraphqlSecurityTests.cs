@@ -207,12 +207,18 @@ public class GraphqlSecurityTests
             using var nitroRequest = new HttpRequestMessage(HttpMethod.Get, "/graphql/");
             nitroRequest.Headers.Accept.ParseAdd("text/html");
             using var nitro = await client.SendAsync(nitroRequest);
-            var isNitro = nitro.IsSuccessStatusCode && nitro.Content.Headers.ContentType?.MediaType == "text/html";
-            Assert.Equal(served, isNitro);
+            var nitroContentType = nitro.Content.Headers.ContentType?.MediaType;
+            var isNitro = nitro.IsSuccessStatusCode && nitroContentType == "text/html";
+            Assert.True(
+                served == isNitro,
+                $"Expected Nitro served={served} in {environment}, got {(int)nitro.StatusCode} ({nitroContentType ?? "<none>"}).");
 
             using var sdl = await client.GetAsync("/graphql?sdl");
-            var isSdl = sdl.IsSuccessStatusCode && (await sdl.Content.ReadAsStringAsync()).Contains("type Query");
-            Assert.Equal(served, isSdl);
+            var sdlBody = await sdl.Content.ReadAsStringAsync();
+            var isSdl = sdl.IsSuccessStatusCode && sdlBody.Contains("type Query");
+            Assert.True(
+                served == isSdl,
+                $"Expected SDL served={served} in {environment}, got {(int)sdl.StatusCode} ({sdl.Content.Headers.ContentType?.MediaType ?? "<none>"}).");
 
             // Regular POST requests keep working in every environment.
             using var post = await client.PostAsJsonAsync("/graphql", new { query = "{ __typename }" });
@@ -251,6 +257,7 @@ public class GraphqlSecurityTests
         services.AddSingleton<AnnouncementImageStore>();
         services.AddScoped<AnnouncementService>();
         services.AddScoped<FeedbackService>();
+        services.AddScoped<AdminDashboardService>();
         services.AddSingleton<FeedbackPhotoEncoder>();
         services.AddScoped<TelegramNotificationService>();
         services.AddSingleton<RequestRateLimiter>();

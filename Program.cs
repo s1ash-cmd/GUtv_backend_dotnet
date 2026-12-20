@@ -81,6 +81,7 @@ builder.Services.AddScoped<BookingService>();
 builder.Services.AddScoped<CartService>();
 builder.Services.AddScoped<AnnouncementService>();
 builder.Services.AddScoped<FeedbackService>();
+builder.Services.AddScoped<AdminDashboardService>();
 builder.Services.AddSingleton<FeedbackPhotoEncoder>();
 builder.Services.AddHostedService<FeedbackDraftCleanup>();
 builder.Services.AddHostedService<SessionCleanupWorker>();

@@ -106,6 +106,7 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
             NullLogger<TelegramNotificationService>.Instance));
         host.Services.AddScoped<BookingService>();
         host.Services.AddScoped<CartService>();
+        host.Services.AddScoped<AdminDashboardService>();
         host.Services.AddHttpContextAccessor();
         host.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(options =>
         {
@@ -131,6 +132,7 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
             .AddTypeExtension<CartMutations>()
             .AddTypeExtension<BookingQueries>()
             .AddTypeExtension<BookingMutations>()
+            .AddTypeExtension<AdminDashboardQueries>()
             .AddProjections()
             .AddFiltering()
             .AddSorting()
@@ -852,6 +854,105 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
             token);
         Assert.False(confirmedRepeat.TryGetProperty("errors", out _), confirmedRepeat.ToString());
         Assert.Equal(JsonValueKind.Null, confirmedRepeat.GetProperty("data").GetProperty("addBookingItemsToCart").GetProperty("editingBookingId").ValueKind);
+    }
+
+    [PostgresFact]
+    public async Task AdminDashboardSummaryRequiresAdminAndReturnsLiveCountsViaGraphQL()
+    {
+        var query = """
+            query {
+              adminDashboardSummary {
+                pendingBookingsCount
+                overdueBookingsCount
+                activeBookingsCount
+                todayPickupsCount
+                todayReturnsCount
+                newFeedbackCount
+                inProgressFeedbackCount
+                equipmentModelsCount
+                equipmentUnitsCount
+                inoperableUnitsCount
+                totalUsersCount
+                bannedUsersCount
+                pendingBookings { id reason equipmentCount hasWarnings userName }
+                overdueBookings { id reason }
+                todaySchedule { id reason }
+                openFeedback { id subject status authorName }
+              }
+            }
+            """;
+
+        // Guest is rejected.
+        var guestRes = await GraphqlAsync(query);
+        AssertErrorCode(guestRes, "AUTH_NOT_AUTHENTICATED");
+
+        // Regular user is rejected.
+        var userToken = await LoginAsync("owner");
+        var userRes = await GraphqlAsync(query, token: userToken);
+        AssertErrorCode(userRes, "AUTH_NOT_AUTHORIZED");
+
+        var now = DateTime.UtcNow;
+        await using (var db = new AppDbContext(Options))
+        {
+            var owner = await db.Users.SingleAsync(u => u.Login == "owner");
+            var admin = new User
+            {
+                Login = "dash-admin",
+                Name = "Dashboard Admin",
+                PasswordHash = BCrypt.Net.BCrypt.HashPassword(Password, 4),
+                JoinYear = now.Year,
+                Role = UserRole.Admin,
+            };
+            db.Users.Add(admin);
+            var item = await db.EqItems.FirstAsync(i => i.InventoryNumber == "CAM-1");
+            db.Bookings.AddRange(
+                new Booking
+                {
+                    UserId = owner.Id,
+                    Reason = "Pending Shoot",
+                    Status = BookingStatus.Pending,
+                    StartTime = now.AddHours(2),
+                    EndTime = now.AddHours(4),
+                    WarningsJson = """{"note":["Check battery"]}""",
+                    BookingItems = [new BookingItem { EqItemId = item.Id, StartDate = now.AddHours(2), EndDate = now.AddHours(4) }],
+                },
+                new Booking
+                {
+                    UserId = owner.Id,
+                    Reason = "Overdue Shoot",
+                    Status = BookingStatus.Approved,
+                    StartTime = now.AddDays(-2),
+                    EndTime = now.AddHours(-1),
+                    WarningsJson = "{}",
+                });
+            db.Feedbacks.Add(new Feedback
+            {
+                UserId = owner.Id,
+                RequestId = Guid.NewGuid(),
+                Kind = FeedbackKind.Problem,
+                Subject = "Broken tripod",
+                Message = "Leg lock stuck",
+                Status = FeedbackStatus.New,
+                CreatedAt = now,
+            });
+            await db.SaveChangesAsync();
+        }
+
+        var adminToken = await LoginAsync("dash-admin");
+        var adminRes = await GraphqlAsync(query, token: adminToken);
+        Assert.False(adminRes.TryGetProperty("errors", out _), adminRes.ToString());
+
+        var summary = adminRes.GetProperty("data").GetProperty("adminDashboardSummary");
+        Assert.Equal(1, summary.GetProperty("pendingBookingsCount").GetInt32());
+        Assert.Equal(1, summary.GetProperty("overdueBookingsCount").GetInt32());
+        Assert.Equal(1, summary.GetProperty("newFeedbackCount").GetInt32());
+        Assert.Equal(2, summary.GetProperty("equipmentModelsCount").GetInt32());
+        Assert.Equal(3, summary.GetProperty("equipmentUnitsCount").GetInt32());
+        Assert.Equal(2, summary.GetProperty("totalUsersCount").GetInt32());
+        Assert.Equal("Pending Shoot", summary.GetProperty("pendingBookings")[0].GetProperty("reason").GetString());
+        Assert.True(summary.GetProperty("pendingBookings")[0].GetProperty("hasWarnings").GetBoolean());
+        Assert.Equal("Overdue Shoot", summary.GetProperty("overdueBookings")[0].GetProperty("reason").GetString());
+        Assert.Equal("Broken tripod", summary.GetProperty("openFeedback")[0].GetProperty("subject").GetString());
     }
 
     private async Task<string> LoginAsync(string login)

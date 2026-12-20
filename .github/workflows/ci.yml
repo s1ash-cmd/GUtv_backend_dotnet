@@ -1,0 +1,73 @@
+name: Backend CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: gutv_test
+          POSTGRES_PASSWORD: gutv_test_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U gutv_test -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Run full test suite (including PostgreSQL tests)
+        env:
+          GUTV_SESSION_TEST_POSTGRES: Host=127.0.0.1;Port=5432;Database=postgres;Username=gutv_test;Password=gutv_test_password
+        run: |
+          set -Eeuo pipefail
+          dotnet test --configuration Release --verbosity minimal --logger "trx;LogFileName=test-results.trx"
+          python3 - <<'PY'
+          import glob, sys, xml.etree.ElementTree as ET
+
+          files = glob.glob("**/test-results.trx", recursive=True)
+          if not files:
+              sys.exit("No TRX test results file found")
+
+          skipped = []
+          total = 0
+          for path in files:
+              root = ET.parse(path).getroot()
+              ns = {"t": "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"}
+              for result in root.findall(".//t:UnitTestResult", ns):
+                  total += 1
+                  outcome = result.attrib.get("outcome", "")
+                  if outcome not in ("Passed",):
+                      skipped.append((result.attrib.get("testName", "?"), outcome))
+
+          print(f"Verified {total} tests in TRX report, non-passed: {len(skipped)}")
+          if total == 0 or skipped:
+              for name, outcome in skipped:
+                  print(f"  {outcome}: {name}")
+              sys.exit(1)
+          PY
