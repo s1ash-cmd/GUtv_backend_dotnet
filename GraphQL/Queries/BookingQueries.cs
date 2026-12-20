@@ -41,6 +41,32 @@ public class BookingQueries
         return bookingService.GetBookingHistoryAsync(id, userId, CurrentUserClaims.IsAdmin(httpUser));
     }
 
+    [Authorize(Roles = ["Admin"])]
+    public Task<BookingSummaryPage> GetAllBookingSummaries(
+        BookingService bookingService, int page = 1, string? search = null,
+        BookingStatus? status = null, bool oldestFirst = false, bool excludePending = false) =>
+        bookingService.GetBookingSummariesAsync(null, page, search, status, oldestFirst, excludePending);
+
+    [Authorize]
+    public Task<BookingSummaryPage> GetMyBookingSummaries(
+        IHttpContextAccessor httpContextAccessor, BookingService bookingService,
+        int page = 1, string? search = null, BookingStatus? status = null, bool oldestFirst = false)
+    {
+        var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
+        return bookingService.GetBookingSummariesAsync(userId, page, search, status, oldestFirst);
+    }
+
+    [Authorize(Roles = ["Admin"])]
+    public Task<UserBookingPage> GetUserBookingHistory(
+        int userId, BookingService bookingService, int page = 1) =>
+        bookingService.GetUserBookingHistoryAsync(userId, page);
+
+    [Authorize(Roles = ["Admin"])]
+    public Task<EquipmentUsagePage> GetEquipmentUsage(
+        int equipmentItemId, BookingService bookingService, int page = 1,
+        string? search = null, BookingStatus? status = null) =>
+        bookingService.GetEquipmentUsageAsync(equipmentItemId, page, search, status);
+
     private const string LegacyList =
         "Возвращает не больше 200 последних бронирований. Используйте постраничный запрос.";
 

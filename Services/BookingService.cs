@@ -335,7 +335,61 @@ public class BookingService(
             page, search?.Trim().TrimStart('#'), status, oldestFirst: false,
             pageSize: EquipmentHistoryPageSize, orderByStartTime: true);
 
+    public async Task<BookingSummaryPage> GetBookingSummariesAsync(
+        int? userId, int page, string? search, BookingStatus? status, bool oldestFirst, bool excludePending = false)
+    {
+        var query = db.Bookings.AsNoTracking();
+        if (userId.HasValue)
+            query = query.Where(b => b.UserId == userId.Value);
+        if (excludePending && !status.HasValue)
+            query = query.Where(b => b.Status != BookingStatus.Pending);
+
+        var result = await PageQueryAsync(query, page, search, status, oldestFirst);
+        var items = await result.Items.Select(b => new BookingSummary(
+            b.Id, b.Revision, b.Reason, b.StartTime, b.EndTime, b.Status,
+            b.WarningsJson, b.Comment, b.AdminComment, b.BookingItems.Count,
+            b.User.Name, b.User.Login, b.User.Role, b.User.AvatarSeed, b.User.AvatarUrl)).ToListAsync();
+        return new BookingSummaryPage(items, result.TotalCount, result.Page, result.PageSize);
+    }
+
+    public async Task<UserBookingPage> GetUserBookingHistoryAsync(int userId, int page)
+    {
+        var result = await PageQueryAsync(db.Bookings.AsNoTracking().Where(b => b.UserId == userId),
+            page, null, null, oldestFirst: false);
+        var items = await result.Items.Select(b => new UserBookingEntry(
+            b.Id, b.Reason, b.StartTime, b.EndTime, b.Status)).ToListAsync();
+        return new UserBookingPage(items, result.TotalCount, result.Page, result.PageSize);
+    }
+
+    public async Task<EquipmentUsagePage> GetEquipmentUsageAsync(
+        int equipmentItemId, int page, string? search, BookingStatus? status)
+    {
+        var result = await PageQueryAsync(
+            db.Bookings.AsNoTracking().Where(b => b.BookingItems.Any(i => i.EqItemId == equipmentItemId)),
+            page, search?.Trim().TrimStart('#'), status, oldestFirst: false,
+            pageSize: EquipmentHistoryPageSize, orderByStartTime: true);
+        var items = await result.Items.Select(b => new EquipmentUsageEntry(
+            b.Id, b.Reason, b.Status, b.User.Name, b.User.Login,
+            b.BookingItems.Where(i => i.EqItemId == equipmentItemId).Min(i => i.StartDate),
+            b.BookingItems.Where(i => i.EqItemId == equipmentItemId).Max(i => i.EndDate),
+            b.BookingItems.Where(i => i.EqItemId == equipmentItemId).All(i => i.IsReturned))).ToListAsync();
+        return new EquipmentUsagePage(items, result.TotalCount, result.Page, result.PageSize);
+    }
+
     private async Task<BookingPagePayload> GetBookingsPageAsync(
+        IQueryable<Booking> query,
+        int page,
+        string? search,
+        BookingStatus? status,
+        bool oldestFirst,
+        int pageSize = DefaultPageSize,
+        bool orderByStartTime = false)
+    {
+        var result = await PageQueryAsync(query, page, search, status, oldestFirst, pageSize, orderByStartTime);
+        return new BookingPagePayload(await result.Items.ToListAsync(), result.TotalCount, result.Page, result.PageSize);
+    }
+
+    private static async Task<(IQueryable<Booking> Items, int TotalCount, int Page, int PageSize)> PageQueryAsync(
         IQueryable<Booking> query,
         int page,
         string? search,
@@ -371,9 +425,9 @@ public class BookingService(
             : oldestFirst
                 ? query.OrderBy(b => b.CreationTime).ThenBy(b => b.Id)
                 : query.OrderByDescending(b => b.CreationTime).ThenByDescending(b => b.Id);
-        var items = await orderedQuery.Skip((page - 1) * pageSize).Take(pageSize).ToListAsync();
+        var items = orderedQuery.Skip((page - 1) * pageSize).Take(pageSize);
 
-        return new BookingPagePayload(items, totalCount, page, pageSize);
+        return (items, totalCount, page, pageSize);
     }
 
     public async Task<List<CalendarBookingPayload>> GetCalendarBookingsAsync(DateTime? start = null, DateTime? end = null)

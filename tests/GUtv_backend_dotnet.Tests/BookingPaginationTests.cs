@@ -19,6 +19,64 @@ namespace GUtv_backend_dotnet.Tests;
 
 public class BookingPaginationTests
 {
+    [Fact]
+    public async Task SummariesKeepPagingAndOwnerScopeWithoutLoadingEquipmentOrPrivateUserFields()
+    {
+        await using var fixture = await Fixture.CreateAsync(65);
+        var page = await fixture.Service.GetBookingSummariesAsync(null, 2, null, null, false, excludePending: true);
+        Assert.Equal(32, page.TotalCount);
+        Assert.Equal(new[] { 4, 2 }, page.Items.Select(b => b.Id));
+        Assert.All(page.Items, b =>
+        {
+            Assert.Equal(1, b.EquipmentCount);
+            Assert.Equal("BetaLogin", b.Login);
+        });
+        Assert.Equal(2, fixture.Commands.Reads.Count);
+        var sql = fixture.Commands.Reads[1];
+        Assert.Contains("COUNT(*)", sql);
+        Assert.DoesNotContain("EqModels", sql);
+        Assert.DoesNotContain("EqItems", sql);
+        Assert.DoesNotContain("PasswordHash", sql);
+
+        var personal = await fixture.Service.GetBookingSummariesAsync(1, 1, " camera ", BookingStatus.Pending, true);
+        Assert.Equal(33, personal.TotalCount);
+        Assert.Equal(1, personal.Items[0].Id);
+        Assert.All(personal.Items, b => Assert.Equal("AlphaLogin", b.Login));
+        var profile = await fixture.Service.GetUserBookingHistoryAsync(1, 99);
+        Assert.Equal(33, profile.TotalCount);
+        Assert.Equal(new[] { 5, 3, 1 }, profile.Items.Select(b => b.Id));
+        Assert.DoesNotContain("BookingItems", fixture.Commands.Reads.Last());
+        Assert.DoesNotContain("JOIN", fixture.Commands.Reads.Last());
+        Assert.Empty(fixture.Db.ChangeTracker.Entries());
+    }
+
+    [Fact]
+    public async Task UsagePeriodAndReturnStatusReferOnlyToTheSelectedItem()
+    {
+        var start = new DateTime(2030, 5, 1, 8, 0, 0, DateTimeKind.Utc);
+        await using var fixture = await Fixture.CreateAsync(1, booking =>
+        {
+            var item = Assert.Single(booking.BookingItems);
+            item.StartDate = start;
+            item.EndDate = start.AddHours(2);
+            item.IsReturned = true;
+            booking.BookingItems.Add(new BookingItem
+            {
+                EqItem = new EqItem { EqModel = item.EqItem.EqModel, InventoryNumber = "0-001-02" },
+                StartDate = start.AddDays(-1), EndDate = start.AddDays(1), IsReturned = false
+            });
+        });
+        var itemId = await fixture.Db.EqItems.Where(i => i.InventoryNumber == "0-001-01").Select(i => i.Id).SingleAsync();
+        var page = await fixture.Service.GetEquipmentUsageAsync(itemId, 99, " #1 ", BookingStatus.Pending);
+        Assert.Equal(1, page.Page);
+        Assert.Equal(10, page.PageSize);
+        var entry = Assert.Single(page.Items);
+        Assert.Equal(start, entry.Start);
+        Assert.Equal(start.AddHours(2), entry.End);
+        Assert.True(entry.Returned);
+        Assert.Equal(2, (await fixture.Service.GetBookingSummariesAsync(null, 1, null, null, false)).Items.Single().EquipmentCount);
+    }
+
     [Theory]
     [InlineData(0, 20, 1, 0)]
     [InlineData(30, 1, 1, 30)]

@@ -169,6 +169,49 @@ public class PostgresCartConcurrencyTests : IAsyncLifetime
     }
 
     [PostgresFact]
+    public async Task CatalogCountsExcludeArchivedItemsAndRespectTheCurrentSessionRole()
+    {
+        await using var db = new AppDbContext(Options);
+        var camera = await db.EqModels.SingleAsync(m => m.Name == "Camera A");
+        camera.Access = EqAccess.Ronin;
+        (await db.EqItems.SingleAsync(i => i.InventoryNumber == "CAM-1")).Operable = false;
+        (await db.EqItems.SingleAsync(i => i.InventoryNumber == "LENS-1")).ArchivedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync();
+
+        const string query = "query($mine: Boolean!) { equipmentCatalog(onlyMine: $mine) { name itemsCount } }";
+        var guest = await GraphqlAsync(query, new { mine = false });
+        var rows = guest.GetProperty("data").GetProperty("equipmentCatalog").EnumerateArray()
+            .ToDictionary(row => row.GetProperty("name").GetString()!, row => row.GetProperty("itemsCount").GetInt32());
+        Assert.Equal(2, rows["Camera A"]);
+        Assert.Equal(0, rows["Lens B"]);
+        Assert.True((await GraphqlAsync(query, new { mine = true })).TryGetProperty("errors", out _));
+
+        var token = await LoginAsync("owner");
+        var restricted = await GraphqlAsync(query, new { mine = true }, token);
+        var allowed = Assert.Single(restricted.GetProperty("data").GetProperty("equipmentCatalog").EnumerateArray());
+        Assert.Equal("Lens B", allowed.GetProperty("name").GetString());
+        (await db.Users.SingleAsync()).Role = UserRole.Ronin;
+        await db.SaveChangesAsync();
+        var expanded = await GraphqlAsync(query, new { mine = true }, token);
+        Assert.Equal(2, expanded.GetProperty("data").GetProperty("equipmentCatalog").GetArrayLength());
+    }
+
+    [PostgresFact]
+    public async Task BookingListsRequireAuthenticationAndKeepAdminQueriesPrivate()
+    {
+        const string mine = "{ myBookingSummaries { totalCount } }";
+        Assert.True((await GraphqlAsync(mine)).TryGetProperty("errors", out _));
+        var token = await LoginAsync("owner");
+        var own = await GraphqlAsync(mine, token: token);
+        Assert.Equal(0, own.GetProperty("data").GetProperty("myBookingSummaries").GetProperty("totalCount").GetInt32());
+        foreach (var field in new[] { "allBookingSummaries", "userBookingHistory(userId: 1)", "equipmentUsage(equipmentItemId: 1)" })
+        {
+            var response = await GraphqlAsync($"{{ {field} {{ totalCount }} }}", token: token);
+            AssertErrorCode(response, "AUTH_NOT_AUTHORIZED");
+        }
+    }
+
+    [PostgresFact]
     public async Task CatalogReturnsCountsForGuestsAndSignedInUsersViaGraphQL()
     {
         const string query = """

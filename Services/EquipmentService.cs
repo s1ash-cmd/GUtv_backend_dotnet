@@ -129,16 +129,36 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
         return models;
     }
 
+    public IQueryable<EquipmentCatalogEntry> GetCatalog(UserRole? role)
+    {
+        var models = db.EqModels.AsNoTracking();
+        if (role.HasValue)
+            models = AccessibleModels(models, role.Value);
+
+        return models.Select(m => new EquipmentCatalogEntry
+        {
+            Id = m.Id,
+            Name = m.Name,
+            Description = m.Description,
+            Category = m.Category,
+            Access = m.Access,
+            AttributesJson = m.AttributesJson,
+            // Inventory size drives the picker. Availability also depends on dates and condition.
+            ItemsCount = m.EqItems.Count(i => i.ArchivedAt == null)
+        });
+    }
+
     public async Task<List<EqModel>> GetAvailableToUserAsync(int userId)
     {
-        var user = await db.Users.FindAsync(userId)
+        var role = await db.Users.Where(u => u.Id == userId).Select(u => (UserRole?)u.Role).SingleOrDefaultAsync()
             ?? throw new GraphQLException("Пользователь не найден");
+        return await AccessibleModels(db.EqModels.AsNoTracking(), role)
+            .Include(m => m.Photos.OrderBy(p => p.Order))
+            .ToListAsync();
+    }
 
-        IQueryable<EqModel> query = db.EqModels
-            .AsNoTracking()
-            .Include(m => m.Photos.OrderBy(p => p.Order));
-
-        query = user.Role switch
+    private static IQueryable<EqModel> AccessibleModels(IQueryable<EqModel> query, UserRole role) =>
+        role switch
         {
             UserRole.Admin or UserRole.Ronin => query,
             UserRole.Osnova => query.Where(m =>
@@ -146,9 +166,6 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
             UserRole.User => query.Where(m => m.Access == EqAccess.User),
             _ => throw new GraphQLException("Неизвестная роль пользователя")
         };
-
-        return await query.ToListAsync();
-    }
 
     public async Task<List<EqModelWithItemsPayload>> GetModelsWithItemsAsync()
     {
@@ -337,15 +354,15 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
 
     public async Task<List<EqItem>> GetItemsByModelAsync(int eqModelId)
     {
-        var modelExists = await db.EqModels.AnyAsync(m => m.Id == eqModelId);
-        if (!modelExists)
-            throw new GraphQLException($"Модель оборудования с ID {eqModelId} не найдена");
-
         var items = await db.EqItems
             .AsNoTracking()
             .Include(i => i.EqModel)
             .Where(i => i.EqModelId == eqModelId && i.ArchivedAt == null)
             .ToListAsync();
+
+        // A non-empty result already proves the parent exists.
+        if (items.Count == 0 && !await db.EqModels.AnyAsync(m => m.Id == eqModelId))
+            throw new GraphQLException($"Модель оборудования с ID {eqModelId} не найдена");
 
         return items;
     }

@@ -8,6 +8,22 @@ namespace GUtv_backend_dotnet.GraphQL.Queries;
 [ExtendObjectType(typeof(Query))]
 public class EquipmentQueries
 {
+    [UseProjection]
+    public IQueryable<EquipmentCatalogEntry> GetEquipmentCatalog(
+        bool onlyMine,
+        ClaimsPrincipal claimsPrincipal,
+        EquipmentService equipmentService)
+    {
+        if (!onlyMine) return equipmentService.GetCatalog(null);
+
+        // SessionAuthenticationMiddleware has already read the current role from the database.
+        if (claimsPrincipal.Identity?.IsAuthenticated != true ||
+            !Enum.TryParse<UserRole>(claimsPrincipal.FindFirstValue(ClaimTypes.Role), out var role))
+            throw new GraphQLException("Для фильтра по правам требуется авторизация");
+
+        return equipmentService.GetCatalog(role);
+    }
+
     public Task<List<EqModel>> GetAllEquipmentModels(EquipmentService equipmentService) =>
         equipmentService.GetAllModelsAsync();
 
