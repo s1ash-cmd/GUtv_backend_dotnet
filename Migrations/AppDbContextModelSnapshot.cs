@@ -146,8 +146,6 @@ namespace GUtv_backend_dotnet.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("UserId");
-
                     b.HasIndex("CreationTime", "Id")
                         .IsDescending();
 
@@ -155,6 +153,15 @@ namespace GUtv_backend_dotnet.Migrations
                         .IsDescending(false, true, true);
 
                     b.HasIndex("Status", "EndTime", "StartTime");
+
+                    b.HasIndex("UserId", "CreationTime", "Id")
+                        .IsDescending(false, true, true);
+
+                    b.HasIndex("UserId", "Status", "CreationTime", "Id")
+                        .IsDescending(false, false, true, true);
+
+                    b.HasIndex("Status", "StartTime", "EndTime", "CreationTime", "Id")
+                        .HasFilter("\"Status\" IN (0, 2)");
 
                     b.ToTable("Bookings");
                 });
@@ -214,9 +221,17 @@ namespace GUtv_backend_dotnet.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("BookingId");
+                    b.HasIndex("BookingId", "Id");
 
-                    b.HasIndex("EqItemId");
+                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex("BookingId", "Id"), new[] { "EqItemId", "StartDate", "EndDate", "IsReturned" });
+
+                    b.HasIndex("EndDate", "StartDate");
+
+                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex("EndDate", "StartDate"), new[] { "BookingId", "EqItemId" });
+
+                    b.HasIndex("EqItemId", "EndDate", "StartDate");
+
+                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex("EqItemId", "EndDate", "StartDate"), new[] { "BookingId", "IsReturned" });
 
                     b.ToTable("BookingItems");
                 });
@@ -326,6 +341,9 @@ namespace GUtv_backend_dotnet.Migrations
                     b.HasIndex("InventoryNumber")
                         .IsUnique();
 
+                    b.HasIndex("EqModelId", "Operable", "Id")
+                        .HasFilter("\"ArchivedAt\" IS NULL");
+
                     b.ToTable("EqItems");
                 });
 
@@ -380,7 +398,9 @@ namespace GUtv_backend_dotnet.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("EqModelId");
+                    b.HasIndex("EqModelId", "Order");
+
+                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex("EqModelId", "Order"), new[] { "Id", "Url" });
 
                     b.ToTable("EqPhotos");
                 });
@@ -435,6 +455,10 @@ namespace GUtv_backend_dotnet.Migrations
                     b.HasIndex("UserId", "RequestId")
                         .IsUnique();
 
+                    b.HasIndex("Status", "CreatedAt", "Id")
+                        .IsDescending(false, true, true)
+                        .HasFilter("\"Status\" IN (0, 1)");
+
                     b.ToTable("Feedbacks");
                 });
 
@@ -475,7 +499,10 @@ namespace GUtv_backend_dotnet.Migrations
                     b.HasIndex("CreatedAt")
                         .HasFilter("\"FeedbackId\" IS NULL");
 
-                    b.HasIndex("FeedbackId");
+                    b.HasIndex("FeedbackId", "Position")
+                        .HasFilter("\"FeedbackId\" IS NOT NULL");
+
+                    NpgsqlIndexBuilderExtensions.IncludeProperties(b.HasIndex("FeedbackId", "Position"), new[] { "Id", "Name" });
 
                     b.HasIndex("UserId", "RequestId", "Position")
                         .IsUnique();
@@ -559,6 +586,9 @@ namespace GUtv_backend_dotnet.Migrations
                     b.Property<int>("Role")
                         .HasColumnType("integer");
 
+                    b.Property<bool>("SkipAutoOsnovaUpgrade")
+                        .HasColumnType("boolean");
+
                     b.Property<long?>("TelegramChatId")
                         .HasColumnType("bigint");
 
@@ -581,6 +611,8 @@ namespace GUtv_backend_dotnet.Migrations
 
                     b.HasIndex("TelegramLinkCode")
                         .HasFilter("\"TelegramLinkCode\" IS NOT NULL");
+
+                    b.HasIndex("Banned", "Role");
 
                     b.ToTable("Users");
                 });

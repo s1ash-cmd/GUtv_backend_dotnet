@@ -149,7 +149,7 @@ public class UserSessionTests
     {
         await using var test = await SessionDatabase.OpenAsync();
         var user = await test.Db.Users.SingleAsync(u => u.Id == 1);
-        user.JoinYear = DateTime.UtcNow.Year - 1;
+        user.JoinYear = DateTime.UtcNow.Year - 2;
         await test.Db.SaveChangesAsync();
         var service = new UserSessionService(test.Db, new UserService(test.Db), SessionDatabase.Auth("short"));
         await Assert.ThrowsAnyAsync<Exception>(() => service.CreateAsync(1, "first"));

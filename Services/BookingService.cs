@@ -4,6 +4,8 @@ using GUtv_backend_dotnet.Models;
 using GUtv_backend_dotnet.Services.Telegram;
 using HotChocolate;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace GUtv_backend_dotnet.Services;
 
@@ -17,6 +19,16 @@ public class BookingService(
     public const int CalendarMaxDays = 100;
     private const int DefaultPageSize = 30;
     private const int EquipmentHistoryPageSize = 10;
+
+    private static readonly Func<AppDbContext, int, Task<Booking?>> BookingByIdQuery =
+        EF.CompileAsyncQuery((AppDbContext ctx, int id) =>
+            ctx.Bookings
+                .AsNoTracking()
+                .Include(b => b.User)
+                .Include(b => b.BookingItems)
+                .ThenInclude(bi => bi.EqItem)
+                .ThenInclude(i => i.EqModel)
+                .FirstOrDefault(b => b.Id == id));
 
     public async Task<Booking> CreateBookingAsync(CreateBookingInput input, int userId)
     {
@@ -65,7 +77,7 @@ public class BookingService(
 
         db.Bookings.Add(booking);
         await db.SaveChangesAsync();
-        return await GetBookingEntityByIdAsync(booking.Id);
+        return BuildDetachedBooking(booking, user, allocation);
     }
 
     public async Task<Booking> UpdateBookingAsync(
@@ -148,7 +160,7 @@ public class BookingService(
             throw BookingChanged(
                 "Бронирование изменилось пока вы его редактировали. Откройте актуальную версию бронирования и повторите сохранение.");
         }
-        return await GetBookingEntityByIdAsync(booking.Id);
+        return BuildDetachedBooking(booking, bookingUser, allocation);
     }
 
     private async Task<EquipmentChangeDetails> GetEquipmentChangesAsync(
@@ -243,7 +255,9 @@ public class BookingService(
 
     public async Task<Booking> GetBookingByIdAsync(int id, int currentUserId, bool isAdmin)
     {
-        var booking = await FindBookingWithIncludes().FirstOrDefaultAsync(b => b.Id == id)
+        var booking = (PostgresBatchHelper.IsStandardNpgsql(db)
+                ? await BookingByIdQuery(db, id)
+                : await FindBookingWithIncludes().FirstOrDefaultAsync(b => b.Id == id))
             ?? throw new GraphQLException($"Бронирование с ID {id} не найдено");
 
         EnsureCanViewBooking(booking.UserId, currentUserId, isAdmin);
@@ -265,6 +279,9 @@ public class BookingService(
 
     public async Task<List<BookingChangePayload>> GetBookingHistoryAsync(int id, int currentUserId, bool isAdmin)
     {
+        if (db.Database.IsNpgsql())
+            return await GetBookingHistoryNpgsqlAsync(id, currentUserId, isAdmin);
+
         var ownerId = await db.Bookings.Where(booking => booking.Id == id)
             .Select(booking => (int?)booking.UserId).SingleOrDefaultAsync()
             ?? throw new GraphQLException($"Бронирование с ID {id} не найдено");
@@ -282,6 +299,43 @@ public class BookingService(
                 change.Revision, change.ActorName, change.ChangedAt, details.Added, details.Removed, details.Fields ?? []);
         }).ToList();
     }
+
+    private Task<List<BookingChangePayload>> GetBookingHistoryNpgsqlAsync(int id, int currentUserId, bool isAdmin) =>
+        PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            await using var batch = new NpgsqlBatch(connection, transaction);
+            batch.AddCommand("SELECT \"UserId\" FROM \"Bookings\" WHERE \"Id\" = @id LIMIT 1")
+                .WithParam("id", id);
+            batch.AddCommand("""
+                SELECT "Revision", "ActorName", "ChangedAt", "EquipmentJson"
+                FROM "BookingEquipmentChanges"
+                WHERE "BookingId" = @id
+                ORDER BY "Revision" DESC
+                """)
+                .WithParam("id", id);
+
+            await using var reader = await batch.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct))
+                throw new GraphQLException($"Бронирование с ID {id} не найдено");
+
+            var ownerId = reader.GetInt32(0);
+            EnsureCanViewBooking(ownerId, currentUserId, isAdmin);
+
+            await reader.NextResultAsync(ct);
+            var result = new List<BookingChangePayload>();
+            while (await reader.ReadAsync(ct))
+            {
+                var details = JsonSerializer.Deserialize<BookingChangeDetails>(reader.GetString(3))!;
+                result.Add(new BookingChangePayload(
+                    reader.GetInt32(0),
+                    reader.GetString(1),
+                    reader.GetUtcDateTime(2),
+                    details.Added,
+                    details.Removed,
+                    details.Fields ?? []));
+            }
+            return result;
+        });
 
     private static void EnsureCanViewBooking(int ownerId, int currentUserId, bool isAdmin)
     {
@@ -338,6 +392,12 @@ public class BookingService(
     public async Task<BookingSummaryPage> GetBookingSummariesAsync(
         int? userId, int page, string? search, BookingStatus? status, bool oldestFirst, bool excludePending = false)
     {
+        if (page < 1)
+            throw new GraphQLException("Номер страницы должен быть больше 0");
+
+        if (db.Database.IsNpgsql())
+            return await GetBookingSummariesNpgsqlAsync(userId, page, search, status, oldestFirst, excludePending);
+
         var query = db.Bookings.AsNoTracking();
         if (userId.HasValue)
             query = query.Where(b => b.UserId == userId.Value);
@@ -352,18 +412,286 @@ public class BookingService(
         return new BookingSummaryPage(items, result.TotalCount, result.Page, result.PageSize);
     }
 
+    private Task<BookingSummaryPage> GetBookingSummariesNpgsqlAsync(
+        int? userId, int page, string? search, BookingStatus? status, bool oldestFirst, bool excludePending)
+    {
+        var effectiveExcludePending = excludePending && !status.HasValue;
+        var searchTerm = search?.Trim().ToLowerInvariant();
+        var hasSearch = !string.IsNullOrEmpty(searchTerm);
+        var orderClause = oldestFirst
+            ? "b.\"CreationTime\" ASC, b.\"Id\" ASC"
+            : "b.\"CreationTime\" DESC, b.\"Id\" DESC";
+
+        if (hasSearch)
+            return GetBookingSummariesSearchNpgsqlAsync(userId, page, searchTerm!, status, effectiveExcludePending, orderClause);
+
+        return GetBookingSummariesUnfilteredNpgsqlAsync(userId, page, status, effectiveExcludePending, orderClause);
+    }
+
+    private Task<BookingSummaryPage> GetBookingSummariesUnfilteredNpgsqlAsync(
+        int? userId, int page, BookingStatus? status, bool excludePending, string orderClause) =>
+        PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            var whereSql = BuildBookingWhereClause(userId.HasValue, status.HasValue, excludePending);
+
+            void BindFilterParams(NpgsqlParameterCollection parameters)
+            {
+                if (userId.HasValue) parameters.Add(new NpgsqlParameter<int>("userId", userId.Value));
+                if (status.HasValue) parameters.Add(new NpgsqlParameter<int>("status", (int)status.Value));
+            }
+
+            var pageSelectSql = $"""
+                SELECT b."Id", b."Revision", b."Reason", b."StartTime", b."EndTime", b."Status",
+                       b."WarningsJson", b."Comment", b."AdminComment",
+                       (SELECT COUNT(*)::int FROM "BookingItems" bi WHERE bi."BookingId" = b."Id") AS "EquipmentCount",
+                       u."Name", u."Login", u."Role", u."AvatarSeed", u."AvatarUrl"
+                FROM (
+                    SELECT "Id", "Revision", "Reason", "StartTime", "EndTime", "Status",
+                           "WarningsJson", "Comment", "AdminComment", "UserId", "CreationTime"
+                    FROM "Bookings" b
+                    {whereSql}
+                    ORDER BY {orderClause}
+                    LIMIT @limit OFFSET @offset
+                ) b
+                INNER JOIN "Users" u ON u."Id" = b."UserId"
+                ORDER BY {orderClause}
+                """;
+
+            // For single-user or pending views on page 1, total is typically <= pageSize:
+            // fetch pageSize + 1 rows first to skip COUNT(*) altogether when everything fits on one page.
+            if (page == 1 && (userId.HasValue || status == BookingStatus.Pending))
+            {
+                await using var cmd = new NpgsqlCommand(pageSelectSql, connection, transaction);
+                BindFilterParams(cmd.Parameters);
+                cmd.WithParam("limit", DefaultPageSize + 1).WithParam("offset", 0);
+
+                var items = await ReadBookingSummariesAsync(cmd, DefaultPageSize + 1, ct);
+                if (items.Count <= DefaultPageSize)
+                    return new BookingSummaryPage(items, items.Count, 1, DefaultPageSize);
+
+                items.RemoveAt(DefaultPageSize);
+                await using var countCmd = new NpgsqlCommand($"SELECT COUNT(*)::int FROM \"Bookings\" b {whereSql}", connection, transaction);
+                BindFilterParams(countCmd.Parameters);
+                var total = Convert.ToInt32(await countCmd.ExecuteScalarAsync(ct));
+                return new BookingSummaryPage(items, total, 1, DefaultPageSize);
+            }
+
+            // On page 1 for global lists, page is never clamped, so COUNT and page SELECT run in one pipelined batch.
+            if (page == 1)
+            {
+                await using var batch = new NpgsqlBatch(connection, transaction);
+                var countBatchCmd = batch.AddCommand($"SELECT COUNT(*)::int FROM \"Bookings\" b {whereSql}");
+                BindFilterParams(countBatchCmd.Parameters);
+
+                var itemsBatchCmd = batch.AddCommand(pageSelectSql);
+                BindFilterParams(itemsBatchCmd.Parameters);
+                itemsBatchCmd.WithParam("limit", DefaultPageSize).WithParam("offset", 0);
+
+                await using var reader = await batch.ExecuteReaderAsync(ct);
+                var totalCount = await reader.ReadAsync(ct) ? reader.GetInt32(0) : 0;
+                await reader.NextResultAsync(ct);
+                var items = await ReadBookingSummariesFromReaderAsync(reader, DefaultPageSize, ct);
+                return new BookingSummaryPage(items, totalCount, 1, DefaultPageSize);
+            }
+
+            int totalForPage;
+            await using (var countCmd = new NpgsqlCommand($"SELECT COUNT(*)::int FROM \"Bookings\" b {whereSql}", connection, transaction))
+            {
+                BindFilterParams(countCmd.Parameters);
+                totalForPage = Convert.ToInt32(await countCmd.ExecuteScalarAsync(ct));
+            }
+            var lastPage = totalForPage == 0 ? 1 : (totalForPage - 1) / DefaultPageSize + 1;
+            var clampedPage = Math.Min(page, lastPage);
+            if (totalForPage == 0)
+                return new BookingSummaryPage([], 0, clampedPage, DefaultPageSize);
+
+            await using var pageCmd = new NpgsqlCommand(pageSelectSql, connection, transaction);
+            BindFilterParams(pageCmd.Parameters);
+            pageCmd.WithParam("limit", DefaultPageSize).WithParam("offset", (clampedPage - 1) * DefaultPageSize);
+            var pageItems = await ReadBookingSummariesAsync(pageCmd, DefaultPageSize, ct);
+            return new BookingSummaryPage(pageItems, totalForPage, clampedPage, DefaultPageSize);
+        });
+
+    private Task<BookingSummaryPage> GetBookingSummariesSearchNpgsqlAsync(
+        int? userId, int page, string searchTerm, BookingStatus? status, bool excludePending, string orderClause) =>
+        PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            var searchId = int.TryParse(searchTerm, out var parsedId) ? parsedId : (int?)null;
+            var likePattern = EscapeLikePattern(searchTerm);
+            var baseWhere = BuildBookingWhereClause(userId.HasValue, status.HasValue, excludePending);
+            var reasonUserFilter = userId.HasValue ? "b.\"UserId\" = @userId AND " : "";
+            var matchedUserFilter = userId.HasValue ? "u.\"Id\" = @userId AND " : "";
+            var idUnion = searchId.HasValue ? "\n                    UNION\n                    SELECT @searchId AS \"Id\"" : "";
+
+            // UNION of separate search branches lets PostgreSQL use each table's pg_trgm GIN index
+            // instead of falling back to a full sequential scan of Bookings for an OR with subqueries.
+            var cteSql = $"""
+                WITH matched_ids AS (
+                    SELECT b."Id"
+                    FROM "Bookings" b
+                    WHERE {reasonUserFilter}b."Reason" ILIKE @pattern ESCAPE '\'
+                    UNION
+                    SELECT b."Id"
+                    FROM "Users" u
+                    INNER JOIN "Bookings" b ON b."UserId" = u."Id"
+                    WHERE {matchedUserFilter}(u."Name" ILIKE @pattern ESCAPE '\' OR u."Login" ILIKE @pattern ESCAPE '\')
+                    UNION
+                    SELECT bi."BookingId" AS "Id"
+                    FROM "EqModels" m
+                    INNER JOIN "EqItems" i ON i."EqModelId" = m."Id"
+                    INNER JOIN "BookingItems" bi ON bi."EqItemId" = i."Id"
+                    WHERE m."Name" ILIKE @pattern ESCAPE '\'{idUnion}
+                ),
+                filtered AS (
+                    SELECT b."Id", b."Revision", b."Reason", b."StartTime", b."EndTime", b."Status",
+                           b."WarningsJson", b."Comment", b."AdminComment", b."UserId", b."CreationTime"
+                    FROM matched_ids mi
+                    INNER JOIN "Bookings" b ON b."Id" = mi."Id"
+                    {baseWhere}
+                )
+                """;
+
+            var selectSql = cteSql + $"""
+                SELECT f."Id", f."Revision", f."Reason", f."StartTime", f."EndTime", f."Status",
+                       f."WarningsJson", f."Comment", f."AdminComment",
+                       (SELECT COUNT(*)::int FROM "BookingItems" bi WHERE bi."BookingId" = f."Id") AS "EquipmentCount",
+                       u."Name", u."Login", u."Role", u."AvatarSeed", u."AvatarUrl",
+                       f."TotalCount"
+                FROM (
+                    SELECT b.*, COUNT(*) OVER()::int AS "TotalCount"
+                    FROM filtered b
+                    ORDER BY {orderClause}
+                    LIMIT @limit OFFSET @offset
+                ) f
+                INNER JOIN "Users" u ON u."Id" = f."UserId"
+                ORDER BY {orderClause.Replace("b.", "f.")}
+                """;
+
+            void BindParams(NpgsqlParameterCollection parameters)
+            {
+                if (userId.HasValue) parameters.Add(new NpgsqlParameter<int>("userId", userId.Value));
+                if (status.HasValue) parameters.Add(new NpgsqlParameter<int>("status", (int)status.Value));
+                if (searchId.HasValue) parameters.Add(new NpgsqlParameter<int>("searchId", searchId.Value));
+                parameters.Add(new NpgsqlParameter<string>("pattern", likePattern));
+            }
+
+            async Task<(List<BookingSummary> Items, int TotalCount)> RunPageAsync(int targetPage)
+            {
+                await using var cmd = new NpgsqlCommand(selectSql, connection, transaction);
+                BindParams(cmd.Parameters);
+                cmd.WithParam("limit", DefaultPageSize).WithParam("offset", (targetPage - 1) * DefaultPageSize);
+                var list = new List<BookingSummary>(DefaultPageSize);
+                var total = 0;
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    total = reader.GetInt32(15);
+                    list.Add(ReadBookingSummaryRow(reader));
+                }
+                return (list, total);
+            }
+
+            var (items, totalCount) = await RunPageAsync(page);
+            if (items.Count > 0 || page == 1)
+                return new BookingSummaryPage(items, totalCount, page, DefaultPageSize);
+
+            // Requested page exceeded lastPage: count once, clamp, and fetch lastPage if non-empty.
+            await using var countCmd = new NpgsqlCommand(cteSql + " SELECT COUNT(*)::int FROM filtered", connection, transaction);
+            BindParams(countCmd.Parameters);
+            totalCount = Convert.ToInt32(await countCmd.ExecuteScalarAsync(ct));
+            var lastPage = totalCount == 0 ? 1 : (totalCount - 1) / DefaultPageSize + 1;
+            var clampedPage = Math.Min(page, lastPage);
+            if (totalCount == 0)
+                return new BookingSummaryPage([], 0, clampedPage, DefaultPageSize);
+
+            var (clampedItems, _) = await RunPageAsync(clampedPage);
+            return new BookingSummaryPage(clampedItems, totalCount, clampedPage, DefaultPageSize);
+        });
+
+    private static string EscapeLikePattern(string value) =>
+        "%" + value.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
+
+    private static string BuildBookingWhereClause(bool hasUserId, bool hasStatus, bool excludePending)
+    {
+        if (!hasUserId && !hasStatus && !excludePending)
+            return "";
+        var parts = new List<string>(3);
+        if (hasUserId) parts.Add("b.\"UserId\" = @userId");
+        if (hasStatus) parts.Add("b.\"Status\" = @status");
+        else if (excludePending) parts.Add("b.\"Status\" <> 0");
+        return "WHERE " + string.Join(" AND ", parts);
+    }
+
+    private static async Task<List<BookingSummary>> ReadBookingSummariesAsync(
+        NpgsqlCommand cmd, int capacity, CancellationToken ct)
+    {
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        return await ReadBookingSummariesFromReaderAsync(reader, capacity, ct);
+    }
+
+    private static async Task<List<BookingSummary>> ReadBookingSummariesFromReaderAsync(
+        System.Data.Common.DbDataReader reader, int capacity, CancellationToken ct)
+    {
+        var items = new List<BookingSummary>(capacity);
+        while (await reader.ReadAsync(ct))
+            items.Add(ReadBookingSummaryRow(reader));
+        return items;
+    }
+
+    private static BookingSummary ReadBookingSummaryRow(System.Data.Common.DbDataReader reader) => new(
+        reader.GetInt32(0),
+        reader.GetInt32(1),
+        reader.GetString(2),
+        reader.GetUtcDateTime(3),
+        reader.GetUtcDateTime(4),
+        (BookingStatus)reader.GetInt32(5),
+        reader.GetString(6),
+        reader.GetNullableString(7),
+        reader.GetNullableString(8),
+        reader.GetInt32(9),
+        reader.GetString(10),
+        reader.GetString(11),
+        (UserRole)reader.GetInt32(12),
+        reader.GetNullableString(13),
+        reader.GetNullableString(14));
+
     public async Task<UserBookingPage> GetUserBookingHistoryAsync(int userId, int page)
     {
+        if (page < 1)
+            throw new GraphQLException("Номер страницы должен быть больше 0");
+
+        if (page == 1)
+        {
+            var items = await db.Bookings.AsNoTracking()
+                .Where(b => b.UserId == userId)
+                .OrderByDescending(b => b.CreationTime).ThenByDescending(b => b.Id)
+                .Take(DefaultPageSize + 1)
+                .Select(b => new UserBookingEntry(b.Id, b.Reason, b.StartTime, b.EndTime, b.Status))
+                .ToListAsync();
+            if (items.Count <= DefaultPageSize)
+                return new UserBookingPage(items, items.Count, 1, DefaultPageSize);
+
+            items.RemoveAt(DefaultPageSize);
+            var total = await db.Bookings.AsNoTracking().CountAsync(b => b.UserId == userId);
+            return new UserBookingPage(items, total, 1, DefaultPageSize);
+        }
+
         var result = await PageQueryAsync(db.Bookings.AsNoTracking().Where(b => b.UserId == userId),
             page, null, null, oldestFirst: false);
-        var items = await result.Items.Select(b => new UserBookingEntry(
+        var pagedItems = await result.Items.Select(b => new UserBookingEntry(
             b.Id, b.Reason, b.StartTime, b.EndTime, b.Status)).ToListAsync();
-        return new UserBookingPage(items, result.TotalCount, result.Page, result.PageSize);
+        return new UserBookingPage(pagedItems, result.TotalCount, result.Page, result.PageSize);
     }
 
     public async Task<EquipmentUsagePage> GetEquipmentUsageAsync(
         int equipmentItemId, int page, string? search, BookingStatus? status)
     {
+        if (page < 1)
+            throw new GraphQLException("Номер страницы должен быть больше 0");
+
+        if (db.Database.IsNpgsql())
+            return await GetEquipmentUsageNpgsqlAsync(equipmentItemId, page, search, status);
+
         var result = await PageQueryAsync(
             db.Bookings.AsNoTracking().Where(b => b.BookingItems.Any(i => i.EqItemId == equipmentItemId)),
             page, search?.Trim().TrimStart('#'), status, oldestFirst: false,
@@ -375,6 +703,111 @@ public class BookingService(
             b.BookingItems.Where(i => i.EqItemId == equipmentItemId).All(i => i.IsReturned))).ToListAsync();
         return new EquipmentUsagePage(items, result.TotalCount, result.Page, result.PageSize);
     }
+
+    private Task<EquipmentUsagePage> GetEquipmentUsageNpgsqlAsync(
+        int equipmentItemId, int page, string? search, BookingStatus? status) =>
+        PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            var searchTerm = search?.Trim().TrimStart('#').Trim().ToLowerInvariant();
+            var hasSearch = !string.IsNullOrEmpty(searchTerm);
+            var searchId = hasSearch && int.TryParse(searchTerm, out var parsedId) ? parsedId : (int?)null;
+
+            var filters = new List<string>(2);
+            if (status.HasValue) filters.Add("b.\"Status\" = @status");
+            if (hasSearch)
+            {
+                var idMatch = searchId.HasValue ? "b.\"Id\" = @searchId OR " : "";
+                filters.Add($"""
+                    ({idMatch}
+                     strpos(lower(u."Name"), @term) > 0 OR
+                     strpos(lower(u."Login"), @term) > 0 OR
+                     strpos(lower(b."Reason"), @term) > 0 OR
+                     EXISTS (
+                         SELECT 1 FROM "BookingItems" bi2
+                         INNER JOIN "EqItems" ei2 ON ei2."Id" = bi2."EqItemId"
+                         INNER JOIN "EqModels" em2 ON em2."Id" = ei2."EqModelId"
+                         WHERE bi2."BookingId" = b."Id" AND strpos(lower(em2."Name"), @term) > 0
+                     ))
+                    """);
+            }
+            var whereSql = filters.Count == 0 ? "" : "WHERE " + string.Join(" AND ", filters);
+
+            var cteSql = $"""
+                WITH item_bookings AS (
+                    SELECT bi."BookingId",
+                           MIN(bi."StartDate") AS "Start",
+                           MAX(bi."EndDate") AS "End",
+                           BOOL_AND(bi."IsReturned") AS "Returned"
+                    FROM "BookingItems" bi
+                    WHERE bi."EqItemId" = @equipmentItemId
+                    GROUP BY bi."BookingId"
+                ),
+                filtered AS (
+                    SELECT b."Id", b."Reason", b."Status", b."StartTime",
+                           u."Name", u."Login",
+                           ib."Start", ib."End", ib."Returned"
+                    FROM item_bookings ib
+                    INNER JOIN "Bookings" b ON b."Id" = ib."BookingId"
+                    INNER JOIN "Users" u ON u."Id" = b."UserId"
+                    {whereSql}
+                )
+                """;
+
+            var selectSql = cteSql + """
+                SELECT "Id", "Reason", "Status", "Name", "Login", "Start", "End", "Returned",
+                       COUNT(*) OVER()::int AS "TotalCount"
+                FROM filtered
+                ORDER BY "StartTime" DESC, "Id" DESC
+                LIMIT @limit OFFSET @offset
+                """;
+
+            void BindParams(NpgsqlParameterCollection parameters)
+            {
+                parameters.Add(new NpgsqlParameter<int>("equipmentItemId", equipmentItemId));
+                if (status.HasValue) parameters.Add(new NpgsqlParameter<int>("status", (int)status.Value));
+                if (searchId.HasValue) parameters.Add(new NpgsqlParameter<int>("searchId", searchId.Value));
+                if (hasSearch) parameters.Add(new NpgsqlParameter<string>("term", searchTerm!));
+            }
+
+            async Task<(List<EquipmentUsageEntry> Items, int TotalCount)> RunPageAsync(int targetPage)
+            {
+                await using var cmd = new NpgsqlCommand(selectSql, connection, transaction);
+                BindParams(cmd.Parameters);
+                cmd.WithParam("limit", EquipmentHistoryPageSize).WithParam("offset", (targetPage - 1) * EquipmentHistoryPageSize);
+                var list = new List<EquipmentUsageEntry>(EquipmentHistoryPageSize);
+                var total = 0;
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                {
+                    total = reader.GetInt32(8);
+                    list.Add(new EquipmentUsageEntry(
+                        reader.GetInt32(0),
+                        reader.GetString(1),
+                        (BookingStatus)reader.GetInt32(2),
+                        reader.GetString(3),
+                        reader.GetString(4),
+                        reader.GetUtcDateTime(5),
+                        reader.GetUtcDateTime(6),
+                        reader.GetBoolean(7)));
+                }
+                return (list, total);
+            }
+
+            var (items, totalCount) = await RunPageAsync(page);
+            if (items.Count > 0 || page == 1)
+                return new EquipmentUsagePage(items, totalCount, page, EquipmentHistoryPageSize);
+
+            await using var countCmd = new NpgsqlCommand(cteSql + " SELECT COUNT(*)::int FROM filtered", connection, transaction);
+            BindParams(countCmd.Parameters);
+            totalCount = Convert.ToInt32(await countCmd.ExecuteScalarAsync(ct));
+            var lastPage = totalCount == 0 ? 1 : (totalCount - 1) / EquipmentHistoryPageSize + 1;
+            var clampedPage = Math.Min(page, lastPage);
+            if (totalCount == 0)
+                return new EquipmentUsagePage([], 0, clampedPage, EquipmentHistoryPageSize);
+
+            var (clampedItems, _) = await RunPageAsync(clampedPage);
+            return new EquipmentUsagePage(clampedItems, totalCount, clampedPage, EquipmentHistoryPageSize);
+        });
 
     private async Task<BookingPagePayload> GetBookingsPageAsync(
         IQueryable<Booking> query,
@@ -441,6 +874,11 @@ public class BookingService(
         if (end.Value - start.Value > TimeSpan.FromDays(CalendarMaxDays))
             throw new GraphQLException($"Период календаря не может превышать {CalendarMaxDays} дней");
 
+        if (db.Database.IsNpgsql())
+            return await GetCalendarBookingsNpgsqlAsync(
+                PostgresBatchHelper.ToUtc(start.Value),
+                PostgresBatchHelper.ToUtc(end.Value));
+
         var query = db.Bookings.AsNoTracking()
             .Where(b => b.Status == BookingStatus.Pending || b.Status == BookingStatus.Approved ||
                         b.Status == BookingStatus.Completed)
@@ -462,6 +900,82 @@ public class BookingService(
                     .ToList()))
             .ToListAsync();
     }
+
+    private Task<List<CalendarBookingPayload>> GetCalendarBookingsNpgsqlAsync(DateTime startUtc, DateTime endUtc) =>
+        PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            await using var batch = new NpgsqlBatch(connection, transaction);
+
+            batch.AddCommand("""
+                SELECT b."Id", u."Name", u."TelegramUsername", b."Reason", b."StartTime", b."EndTime", b."Status"
+                FROM "Bookings" b
+                INNER JOIN "Users" u ON u."Id" = b."UserId"
+                WHERE b."Status" IN (0, 2, 3) AND b."StartTime" < @end AND b."EndTime" > @start
+                ORDER BY b."StartTime", b."Id"
+                """)
+                .WithParam("start", startUtc)
+                .WithParam("end", endUtc);
+
+            batch.AddCommand("""
+                SELECT bi."BookingId", bi."Id", m."Name", i."InventoryNumber"
+                FROM "Bookings" b
+                INNER JOIN "BookingItems" bi ON bi."BookingId" = b."Id"
+                INNER JOIN "EqItems" i ON i."Id" = bi."EqItemId"
+                INNER JOIN "EqModels" m ON m."Id" = i."EqModelId"
+                WHERE b."Status" IN (0, 2, 3) AND b."StartTime" < @end AND b."EndTime" > @start
+                """)
+                .WithParam("start", startUtc)
+                .WithParam("end", endUtc);
+
+            await using var reader = await batch.ExecuteReaderAsync(ct);
+
+            var bookings = new List<CalendarBookingPayload>(128);
+            var equipmentByBooking = new Dictionary<int, List<CalendarEquipmentPayload>>(128);
+            while (await reader.ReadAsync(ct))
+            {
+                var bookingId = reader.GetInt32(0);
+                var equipment = new List<CalendarEquipmentPayload>(4);
+                equipmentByBooking[bookingId] = equipment;
+                bookings.Add(new CalendarBookingPayload(
+                    bookingId,
+                    reader.GetString(1),
+                    reader.GetNullableString(2),
+                    reader.GetString(3),
+                    reader.GetUtcDateTime(4),
+                    reader.GetUtcDateTime(5),
+                    (BookingStatus)reader.GetInt32(6),
+                    equipment));
+            }
+
+            if (bookings.Count == 0)
+                return bookings;
+
+            await reader.NextResultAsync(ct);
+            var lastBookingId = -1;
+            List<CalendarEquipmentPayload>? currentList = null;
+            while (await reader.ReadAsync(ct))
+            {
+                var bookingId = reader.GetInt32(0);
+                if (bookingId != lastBookingId)
+                {
+                    lastBookingId = bookingId;
+                    equipmentByBooking.TryGetValue(bookingId, out currentList);
+                }
+
+                currentList?.Add(new CalendarEquipmentPayload(
+                    reader.GetInt32(1),
+                    reader.GetString(2),
+                    reader.GetString(3)));
+            }
+
+            foreach (var equipment in equipmentByBooking.Values)
+            {
+                if (equipment.Count > 1)
+                    equipment.Sort(static (a, b) => a.Id.CompareTo(b.Id));
+            }
+
+            return bookings;
+        });
 
     public async Task<List<Booking>> GetBookingsByEquipmentItemAsync(int eqItemId)
     {
@@ -486,7 +1000,7 @@ public class BookingService(
         if (string.IsNullOrWhiteSpace(inventoryNumber))
             throw new GraphQLException("Инвентарный номер не может быть пустым");
 
-        var eqItem = await db.EqItems
+        var eqItem = await db.EqItems.AsNoTracking()
             .FirstOrDefaultAsync(i => i.InventoryNumber.ToLower() == inventoryNumber.ToLower())
             ?? throw new GraphQLException(
                 $"Оборудование с инвентарным номером {inventoryNumber} не найдено");
@@ -502,7 +1016,8 @@ public class BookingService(
         return bookings;
     }
 
-    public async Task<Booking> ApproveBookingAsync(int bookingId, int expectedRevision, int actorUserId, string? adminComment = null)
+    public async Task<Booking> ApproveBookingAsync(
+        int bookingId, int expectedRevision, int actorUserId, string? adminComment = null, bool formatAdminComment = false)
     {
         var oldStatus = await ExecuteBookingTransactionAsync(bookingId, async () =>
         {
@@ -519,8 +1034,11 @@ public class BookingService(
             var previousStatus = booking.Status;
             booking.Status = BookingStatus.Approved;
             booking.Revision++;
-            if (!string.IsNullOrWhiteSpace(adminComment))
-                booking.AdminComment = adminComment;
+            var effectiveComment = formatAdminComment
+                ? BookingAdminCommentFormatter.Format(actor, adminComment)
+                : adminComment;
+            if (!string.IsNullOrWhiteSpace(effectiveComment))
+                booking.AdminComment = effectiveComment;
 
             RecordBookingChange(booking, actor, before);
             await db.SaveChangesAsync();
@@ -582,8 +1100,8 @@ public class BookingService(
         await using var transaction = await db.Database.BeginTransactionAsync();
         try
         {
-            foreach (var bookingId in candidateIds)
-                await AcquireAdvisoryLockAsync(AdvisoryLockGroup.Booking, bookingId);
+            await AdvisoryLocks.AcquireManyAsync(
+                db, AdvisoryLockGroup.Booking, candidateIds, executeOnRelationalTestProvider: true);
 
             db.ChangeTracker.Clear();
             var bookings = await db.Bookings
@@ -614,7 +1132,8 @@ public class BookingService(
         }
     }
 
-    public async Task<Booking> CancelBookingAsync(int bookingId, int userId, bool isAdmin, int expectedRevision, string? adminComment = null)
+    public async Task<Booking> CancelBookingAsync(
+        int bookingId, int userId, bool isAdmin, int expectedRevision, string? adminComment = null, bool formatAdminComment = false)
     {
         var oldStatus = await ExecuteBookingTransactionAsync(bookingId, async () =>
         {
@@ -644,8 +1163,14 @@ public class BookingService(
             booking.Status = BookingStatus.Cancelled;
             booking.Revision++;
 
-            if (isAdmin && !string.IsNullOrWhiteSpace(adminComment))
-                booking.AdminComment = adminComment;
+            if (isAdmin)
+            {
+                var effectiveComment = formatAdminComment
+                    ? BookingAdminCommentFormatter.Format(actor, adminComment)
+                    : adminComment;
+                if (!string.IsNullOrWhiteSpace(effectiveComment))
+                    booking.AdminComment = effectiveComment;
+            }
 
             RecordBookingChange(booking, actor, before);
             await db.SaveChangesAsync();
@@ -738,10 +1263,10 @@ public class BookingService(
         var normalized = NormalizeRequestedEquipment(input.Equipment);
 
         // Lock every involved model in deterministic ascending order before reading availability.
-        foreach (var requestedItem in normalized)
-            await AcquireAdvisoryLockAsync(AdvisoryLockGroup.EquipmentModel, requestedItem.EqModelId);
-
         var requestedModelIds = normalized.Select(r => r.EqModelId).ToArray();
+        await AdvisoryLocks.AcquireManyAsync(
+            db, AdvisoryLockGroup.EquipmentModel, requestedModelIds, executeOnRelationalTestProvider: true);
+
         var modelsById = await db.EqModels.AsNoTracking()
             .Where(m => requestedModelIds.Contains(m.Id))
             .ToDictionaryAsync(m => m.Id);
@@ -750,15 +1275,21 @@ public class BookingService(
             .SelectMany(r => r.SelectedItemIds ?? [])
             .Distinct()
             .ToArray();
-        var selectedItemsById = await db.EqItems.AsNoTracking()
+        var selectedItemRows = await db.EqItems.AsNoTracking()
             .Where(item => allSelectedIds.Contains(item.Id))
-            .ToDictionaryAsync(item => item.Id);
-
-        var availableSelectedIds = (await EquipmentAvailability.ForPeriod(
-                db.EqItems, input.StartTime, input.EndTime, excludedBookingId)
-            .Where(item => allSelectedIds.Contains(item.Id))
-            .Select(item => item.Id)
-            .ToListAsync()).ToHashSet();
+            .Select(item => new
+            {
+                Item = item,
+                IsAvailable = item.Operable && item.ArchivedAt == null &&
+                    !item.BookingItems.Any(bookingItem =>
+                        (!excludedBookingId.HasValue || bookingItem.BookingId != excludedBookingId.Value) &&
+                        (bookingItem.Booking.Status == BookingStatus.Pending ||
+                         bookingItem.Booking.Status == BookingStatus.Approved) &&
+                        input.StartTime < bookingItem.EndDate && input.EndTime > bookingItem.StartDate)
+            })
+            .ToListAsync();
+        var selectedItemsById = selectedItemRows.ToDictionary(row => row.Item.Id, row => row.Item);
+        var availableSelectedIds = selectedItemRows.Where(row => row.IsAvailable).Select(row => row.Item.Id).ToHashSet();
 
         var items = new List<BookingItem>(allSelectedIds.Length);
         foreach (var requestedItem in normalized)
@@ -807,10 +1338,60 @@ public class BookingService(
             }));
         }
 
-        return new EquipmentAllocation(items, warnings);
+        return new EquipmentAllocation(items, warnings, modelsById, selectedItemsById);
     }
 
-    private sealed record EquipmentAllocation(List<BookingItem> Items, Dictionary<string, object> Warnings);
+    private sealed record EquipmentAllocation(
+        List<BookingItem> Items,
+        Dictionary<string, object> Warnings,
+        Dictionary<int, EqModel> ModelsById,
+        Dictionary<int, EqItem> SelectedItemsById);
+
+    private static Booking BuildDetachedBooking(Booking saved, User owner, EquipmentAllocation allocation)
+    {
+        var items = new List<BookingItem>(allocation.Items.Count);
+        foreach (var item in allocation.Items)
+        {
+            var srcItem = allocation.SelectedItemsById[item.EqItemId];
+            var srcModel = allocation.ModelsById[srcItem.EqModelId];
+            items.Add(new BookingItem
+            {
+                Id = item.Id,
+                BookingId = saved.Id,
+                EqItemId = item.EqItemId,
+                StartDate = item.StartDate,
+                EndDate = item.EndDate,
+                IsReturned = item.IsReturned,
+                IsExplicitlySelected = item.IsExplicitlySelected,
+                EqItem = new EqItem
+                {
+                    Id = srcItem.Id,
+                    EqModelId = srcItem.EqModelId,
+                    InventoryNumber = srcItem.InventoryNumber,
+                    Operable = srcItem.Operable,
+                    ArchivedAt = srcItem.ArchivedAt,
+                    EqModel = srcModel
+                }
+            });
+        }
+
+        return new Booking
+        {
+            Id = saved.Id,
+            Revision = saved.Revision,
+            UserId = saved.UserId,
+            User = owner,
+            Reason = saved.Reason,
+            CreationTime = saved.CreationTime,
+            Status = saved.Status,
+            StartTime = saved.StartTime,
+            EndTime = saved.EndTime,
+            WarningsJson = saved.WarningsJson,
+            Comment = saved.Comment,
+            AdminComment = saved.AdminComment,
+            BookingItems = items
+        };
+    }
 
     private IQueryable<Booking> FindBookingWithIncludes()
     {
@@ -824,7 +1405,10 @@ public class BookingService(
 
     private async Task<Booking> GetBookingEntityByIdAsync(int id)
     {
-        return await FindBookingWithIncludes().FirstAsync(b => b.Id == id);
+        return (PostgresBatchHelper.IsStandardNpgsql(db)
+                ? await BookingByIdQuery(db, id)
+                : await FindBookingWithIncludes().FirstOrDefaultAsync(b => b.Id == id))
+            ?? throw new InvalidOperationException($"Бронирование с ID {id} не найдено");
     }
 
     private static string SerializeWarnings(Dictionary<string, object> warnings)

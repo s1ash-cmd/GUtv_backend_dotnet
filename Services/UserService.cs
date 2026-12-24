@@ -10,6 +10,10 @@ public class UserService
 {
     private readonly AppDbContext _db;
 
+    private static readonly Func<AppDbContext, long, Task<User?>> UserByTelegramChatIdQuery =
+        EF.CompileAsyncQuery((AppDbContext ctx, long chatId) =>
+            ctx.Users.AsNoTracking().FirstOrDefault(u => u.TelegramChatId == chatId));
+
     public UserService(AppDbContext db)
     {
         _db = db;
@@ -17,6 +21,10 @@ public class UserService
 
     public const int MaxLoginLength = 64;
     public const int MaxNameLength = 120;
+    public const int AutoOsnovaUpgradeMonth = 9;
+
+    private static readonly TimeZoneInfo StudioTimeZone =
+        TimeZoneInfo.FindSystemTimeZoneById("Europe/Moscow");
 
     public async Task<User> CreateUser(
         string login, string password, string name,
@@ -60,7 +68,7 @@ public class UserService
                 Name = name,
                 AvatarSeed = GenerateAvatarSeed(),
                 Role = role,
-                JoinYear = joinYear ?? DateTime.UtcNow.Year
+                JoinYear = joinYear ?? TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, StudioTimeZone).Year
             };
 
             if (!await _db.Users.AnyAsync())
@@ -88,7 +96,7 @@ public class UserService
 
     public async Task<User?> GetByLoginAsync(string login)
     {
-        return await FindByLogin(login.Trim()).FirstOrDefaultAsync();
+        return await FindByLogin(login.Trim()).AsNoTracking().FirstOrDefaultAsync();
     }
 
     // Normalize both operands in PostgreSQL, using the same rules as the unique column.
@@ -109,6 +117,12 @@ public class UserService
     {
         if (page < 1)
             throw new GraphQLException("Номер страницы должен быть больше 0");
+
+        var term = search?.Trim().TrimStart('@').ToLowerInvariant();
+        var hasSearch = !string.IsNullOrEmpty(term);
+
+        if (_db.Database.IsNpgsql() && !hasSearch && page == 1)
+            return await GetUsersPageFirstUnfilteredNpgsqlAsync(group, descending);
 
         var byGroup = await _db.Users.AsNoTracking()
             .GroupBy(u => new { u.Banned, u.Role })
@@ -132,23 +146,149 @@ public class UserService
             _ => query
         };
 
-        var term = search?.Trim().TrimStart('@').ToLowerInvariant();
-        if (!string.IsNullOrEmpty(term))
-            query = query.Where(u =>
-                u.Name.ToLower().Contains(term) ||
-                u.Login.ToLower().Contains(term) ||
-                (u.TelegramUsername != null && u.TelegramUsername.ToLower().Contains(term)));
+        if (hasSearch)
+        {
+            if (_db.Database.IsNpgsql())
+            {
+                var pattern = "%" + term!.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
+                query = query.Where(u =>
+                    EF.Functions.ILike(u.Name, pattern, "\\") ||
+                    EF.Functions.ILike(u.Login, pattern, "\\") ||
+                    (u.TelegramUsername != null && EF.Functions.ILike(u.TelegramUsername, pattern, "\\")));
+            }
+            else
+            {
+                query = query.Where(u =>
+                    u.Name.ToLower().Contains(term!) ||
+                    u.Login.ToLower().Contains(term!) ||
+                    (u.TelegramUsername != null && u.TelegramUsername.ToLower().Contains(term!)));
+            }
+        }
 
-        var totalCount = await query.CountAsync();
-        var lastPage = totalCount == 0 ? 1 : (totalCount - 1) / UsersPageSize + 1;
-        page = Math.Min(page, lastPage);
         var ordered = descending
             ? query.OrderByDescending(u => u.Name.ToLower()).ThenByDescending(u => u.Id)
             : query.OrderBy(u => u.Name.ToLower()).ThenBy(u => u.Id);
-        var items = await ordered.Skip((page - 1) * UsersPageSize).Take(UsersPageSize).ToListAsync();
+
+        int totalCount;
+        List<User> items;
+        if (!hasSearch)
+        {
+            totalCount = CountForGroup(counts, group);
+            var lastPage = totalCount == 0 ? 1 : (totalCount - 1) / UsersPageSize + 1;
+            page = Math.Min(page, lastPage);
+            items = totalCount == 0
+                ? []
+                : await ordered.Skip((page - 1) * UsersPageSize).Take(UsersPageSize).ToListAsync();
+        }
+        else if (page == 1)
+        {
+            items = await ordered.Take(UsersPageSize + 1).ToListAsync();
+            if (items.Count <= UsersPageSize)
+            {
+                totalCount = items.Count;
+            }
+            else
+            {
+                items.RemoveAt(UsersPageSize);
+                totalCount = await query.CountAsync();
+            }
+        }
+        else
+        {
+            totalCount = await query.CountAsync();
+            var lastPage = totalCount == 0 ? 1 : (totalCount - 1) / UsersPageSize + 1;
+            page = Math.Min(page, lastPage);
+            items = totalCount == 0
+                ? []
+                : await ordered.Skip((page - 1) * UsersPageSize).Take(UsersPageSize).ToListAsync();
+        }
 
         return new UserPagePayload(items, totalCount, page, UsersPageSize, counts);
     }
+
+    private Task<UserPagePayload> GetUsersPageFirstUnfilteredNpgsqlAsync(UserListGroup group, bool descending) =>
+        PostgresBatchHelper.ExecuteConnectionAsync(_db, async (connection, transaction, ct) =>
+        {
+            var groupWhere = group switch
+            {
+                UserListGroup.Banned => "WHERE \"Banned\"",
+                UserListGroup.Admins => "WHERE NOT \"Banned\" AND \"Role\" = 3",
+                UserListGroup.Osnova => "WHERE NOT \"Banned\" AND \"Role\" IN (1, 2)",
+                UserListGroup.Users => "WHERE NOT \"Banned\" AND \"Role\" = 0",
+                _ => ""
+            };
+            var orderClause = descending
+                ? "lower(\"Name\") DESC, \"Id\" DESC"
+                : "lower(\"Name\") ASC, \"Id\" ASC";
+
+            await using var batch = new NpgsqlBatch(connection, transaction);
+            batch.AddCommand("""
+                SELECT "Banned", "Role", COUNT(*)::int
+                FROM "Users"
+                GROUP BY "Banned", "Role"
+                """);
+            batch.AddCommand($"""
+                SELECT "Id", "Login", "Name", "AvatarSeed", "AvatarUrl",
+                       "TelegramChatId", "TelegramUsername", "Role", "Banned", "BanReason", "JoinYear"
+                FROM "Users"
+                {groupWhere}
+                ORDER BY {orderClause}
+                LIMIT @limit
+                """)
+                .WithParam("limit", UsersPageSize);
+
+            await using var reader = await batch.ExecuteReaderAsync(ct);
+
+            int all = 0, admins = 0, osnova = 0, users = 0, banned = 0;
+            while (await reader.ReadAsync(ct))
+            {
+                var isBanned = reader.GetBoolean(0);
+                var role = (UserRole)reader.GetInt32(1);
+                var count = reader.GetInt32(2);
+                all += count;
+                switch (GroupOf(isBanned, role))
+                {
+                    case UserListGroup.Admins: admins += count; break;
+                    case UserListGroup.Osnova: osnova += count; break;
+                    case UserListGroup.Users: users += count; break;
+                    case UserListGroup.Banned: banned += count; break;
+                }
+            }
+
+            var counts = new UserGroupCounts(all, admins, osnova, users, banned);
+            var totalCount = CountForGroup(counts, group);
+
+            await reader.NextResultAsync(ct);
+            var items = new List<User>(Math.Min(totalCount, UsersPageSize));
+            while (await reader.ReadAsync(ct))
+            {
+                items.Add(new User
+                {
+                    Id = reader.GetInt32(0),
+                    Login = reader.GetString(1),
+                    Name = reader.GetString(2),
+                    AvatarSeed = reader.GetNullableString(3),
+                    AvatarUrl = reader.GetNullableString(4),
+                    TelegramChatId = reader.IsDBNull(5) ? null : reader.GetInt64(5),
+                    TelegramUsername = reader.GetNullableString(6),
+                    Role = (UserRole)reader.GetInt32(7),
+                    Banned = reader.GetBoolean(8),
+                    BanReason = reader.GetNullableString(9),
+                    JoinYear = reader.GetInt32(10)
+                });
+            }
+
+            return new UserPagePayload(items, totalCount, 1, UsersPageSize, counts);
+        });
+
+    private static int CountForGroup(UserGroupCounts counts, UserListGroup group) => group switch
+    {
+        UserListGroup.Admins => counts.Admins,
+        UserListGroup.Osnova => counts.Osnova,
+        UserListGroup.Users => counts.Users,
+        UserListGroup.Banned => counts.Banned,
+        _ => counts.All
+    };
 
     private static UserListGroup GroupOf(bool banned, UserRole role) =>
         banned ? UserListGroup.Banned
@@ -183,17 +323,29 @@ public class UserService
         return user is not null && passwordMatches ? user : null;
     }
 
-    public async Task<User?> GetByTelegramChatIdAsync(long chatId)
+    public Task<User?> GetByTelegramChatIdAsync(long chatId)
     {
-        return await _db.Users.FirstOrDefaultAsync(u => u.TelegramChatId == chatId);
+        return PostgresBatchHelper.IsStandardNpgsql(_db)
+            ? UserByTelegramChatIdQuery(_db, chatId)
+            : _db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.TelegramChatId == chatId);
     }
 
-    public async Task<User> EnsureRoleUpgradeOnAuthorizationAsync(User user)
+    public static bool IsEligibleForAutoOsnovaUpgrade(int joinYear, DateTime utcNow)
     {
-        if (user.Role != UserRole.User)
+        var studioNow = TimeZoneInfo.ConvertTimeFromUtc(
+            DateTime.SpecifyKind(utcNow, DateTimeKind.Utc),
+            StudioTimeZone);
+        var upgradeYear = joinYear + 1;
+        return studioNow.Year > upgradeYear ||
+               (studioNow.Year == upgradeYear && studioNow.Month >= AutoOsnovaUpgradeMonth);
+    }
+
+    public async Task<User> EnsureRoleUpgradeOnAuthorizationAsync(User user, DateTime? utcNow = null)
+    {
+        if (user.Role != UserRole.User || user.SkipAutoOsnovaUpgrade)
             return user;
 
-        if (user.JoinYear > DateTime.UtcNow.Year - 1)
+        if (!IsEligibleForAutoOsnovaUpgrade(user.JoinYear, utcNow ?? DateTime.UtcNow))
             return user;
 
         user.Role = UserRole.Osnova;
@@ -203,12 +355,34 @@ public class UserService
 
     public async Task<User> SetRole(int userId, UserRole role)
     {
-        var user = await _db.Users.FindAsync(userId)
-            ?? throw new GraphQLException("Пользователь не найден");
+        var ownsTransaction = _db.Database.CurrentTransaction is null;
+        await using var transaction = ownsTransaction
+            ? await _db.Database.BeginTransactionAsync()
+            : null;
+        try
+        {
+            var query = _db.Database.IsNpgsql()
+                ? _db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\" = {userId} FOR UPDATE")
+                : _db.Users.Where(u => u.Id == userId);
+            var user = await query.SingleOrDefaultAsync()
+                ?? throw new GraphQLException("Пользователь не найден");
 
-        user.Role = role;
-        await _db.SaveChangesAsync();
-        return user;
+            user.Role = role;
+            if (role == UserRole.User)
+                user.SkipAutoOsnovaUpgrade = true;
+
+            await _db.SaveChangesAsync();
+            if (transaction is not null)
+                await transaction.CommitAsync();
+            return user;
+        }
+        catch
+        {
+            if (transaction is not null)
+                await transaction.RollbackAsync();
+            _db.ChangeTracker.Clear();
+            throw;
+        }
     }
 
     public async Task<User> SetBanned(int userId, bool banned, string? reason = null)
@@ -296,12 +470,16 @@ public class UserService
 
     public async Task UpdateTelegramUsernameAsync(long chatId, string? newUsername)
     {
-        var user = await _db.Users.FirstOrDefaultAsync(u => u.TelegramChatId == chatId);
+        var current = await _db.Users.AsNoTracking()
+            .Where(u => u.TelegramChatId == chatId)
+            .Select(u => new { u.Id, u.TelegramUsername })
+            .FirstOrDefaultAsync();
 
-        if (user != null && user.TelegramUsername != newUsername)
+        if (current is not null && current.TelegramUsername != newUsername)
         {
-            user.TelegramUsername = newUsername;
-            await _db.SaveChangesAsync();
+            await _db.Users
+                .Where(u => u.Id == current.Id)
+                .ExecuteUpdateAsync(s => s.SetProperty(u => u.TelegramUsername, newUsername));
         }
     }
 

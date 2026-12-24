@@ -38,20 +38,20 @@ public class TelegramNotificationService(
         var chats = await db.Users.AsNoTracking()
             .Where(u => u.Role == UserRole.Admin && !u.Banned && u.TelegramChatId > 0)
             .Select(u => u.TelegramChatId!.Value).Distinct().ToListAsync(cancellationToken);
-        foreach (var chat in chats)
+        await SendToChatsInParallelAsync(chats, async (chat, ct) =>
         {
             try
             {
                 await botClient.SendMessage(chat, text, parseMode: ParseMode.Html,
-                    replyMarkup: keyboard, cancellationToken: cancellationToken);
+                    replyMarkup: keyboard, cancellationToken: ct);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
             {
                 logger.LogWarning("Password reset notification failed for chat {ChatId}: {ErrorType}",
                     chat, ex.GetType().Name);
             }
-        }
+        }, cancellationToken);
     }
 
     public async Task NotifyAdminsNewFeedback(int id, CancellationToken cancellationToken)
@@ -67,20 +67,20 @@ public class TelegramNotificationService(
         var keyboard = new InlineKeyboardMarkup(InlineKeyboardButton.WithUrl(
             "Открыть обращение", $"https://gutvbooker.ru/dashboard/feedback?id={id}"));
 
-        foreach (var chatId in chatIds)
+        await SendToChatsInParallelAsync(chatIds, async (chatId, ct) =>
         {
             try
             {
                 await botClient.SendMessage(chatId, $"Новое обращение №{id}\nТип: {type}",
-                    replyMarkup: keyboard, cancellationToken: cancellationToken);
+                    replyMarkup: keyboard, cancellationToken: ct);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception exception)
             {
                 logger.LogWarning("Telegram feedback notification {FeedbackId} failed for chat {ChatId}: {ErrorType}",
                     id, chatId, exception.GetType().Name);
             }
-        }
+        }, cancellationToken);
     }
 
     public async Task NotifyBookingSubmittedAsync(
@@ -147,6 +147,7 @@ public class TelegramNotificationService(
         {
             var admins = await db.Users.AsNoTracking()
                 .Where(u => u.Role == UserRole.Admin && !u.Banned && u.TelegramChatId > 0)
+                .Select(u => new { u.Id, ChatId = u.TelegramChatId!.Value })
                 .ToListAsync(cancellationToken);
 
             if (admins.Count == 0)
@@ -162,24 +163,24 @@ public class TelegramNotificationService(
                 }
             });
 
-            foreach (var admin in admins)
+            await SendToChatsInParallelAsync(admins, async (admin, ct) =>
             {
                 try
                 {
                     await botClient.SendMessage(
-                        chatId: admin.TelegramChatId!.Value,
+                        chatId: admin.ChatId,
                         text: message,
                         parseMode: ParseMode.Html,
                         replyMarkup: keyboard,
-                        cancellationToken: cancellationToken);
+                        cancellationToken: ct);
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     logger.LogError(ex, "Telegram notification failed for admin {UserId}, booking {BookingId}",
                         admin.Id, loadedBooking.Id);
                 }
-            }
+            }, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
@@ -304,6 +305,7 @@ public class TelegramNotificationService(
             var admins = await db.Users.AsNoTracking()
                 .Where(u => u.Role == UserRole.Admin && !u.Banned && u.TelegramChatId > 0 &&
                             u.Id != actorUserId && u.Id != loadedBooking.UserId)
+                .Select(u => new { u.Id, ChatId = u.TelegramChatId!.Value })
                 .ToListAsync(cancellationToken);
             if (admins.Count == 0)
                 return;
@@ -312,29 +314,45 @@ public class TelegramNotificationService(
                 .SingleOrDefaultAsync(u => u.Id == actorUserId, cancellationToken);
             var message = BuildDecidedMessage(loadedBooking, actor);
 
-            foreach (var admin in admins)
+            await SendToChatsInParallelAsync(admins, async (admin, ct) =>
             {
                 try
                 {
                     await botClient.SendMessage(
-                        chatId: admin.TelegramChatId!.Value,
+                        chatId: admin.ChatId,
                         text: message,
                         parseMode: ParseMode.Html,
-                        cancellationToken: cancellationToken);
+                        cancellationToken: ct);
                 }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     logger.LogError(ex, "Telegram decision notification failed for admin {UserId}, booking {BookingId}",
                         admin.Id, loadedBooking.Id);
                 }
-            }
+            }, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception ex)
         {
             logger.LogError(ex, "Telegram decision notification failed for booking {BookingId}", loadedBooking.Id);
         }
+    }
+
+    private static Task SendToChatsInParallelAsync<T>(
+        IReadOnlyList<T> recipients,
+        Func<T, CancellationToken, Task> send,
+        CancellationToken cancellationToken)
+    {
+        if (recipients.Count == 0)
+            return Task.CompletedTask;
+        if (recipients.Count == 1)
+            return send(recipients[0], cancellationToken);
+
+        return Parallel.ForEachAsync(
+            recipients,
+            new ParallelOptions { MaxDegreeOfParallelism = 6, CancellationToken = cancellationToken },
+            async (recipient, ct) => await send(recipient, ct));
     }
 
     private async Task<Booking> LoadBooking(int bookingId, CancellationToken cancellationToken = default)

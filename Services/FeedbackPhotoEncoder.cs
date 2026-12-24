@@ -1,3 +1,4 @@
+using System.Buffers;
 using ImageMagick;
 
 namespace GUtv_backend_dotnet.Services;
@@ -13,25 +14,31 @@ public sealed class FeedbackPhotoEncoder
             throw new GraphQLException("Размер одного фото не должен превышать 5 МБ");
 
         await processing.WaitAsync(ct);
+        var rentedBuffer = ArrayPool<byte>.Shared.Rent((base64.Length * 3 / 4) + 4);
         try
         {
-            var bytes = Convert.FromBase64String(base64);
-            if (bytes.Length == 0 || bytes.Length > maxSize)
-                throw new GraphQLException("Размер одного фото не должен превышать 5 МБ");
+            return await Task.Run(() =>
+            {
+                if (!Convert.TryFromBase64String(base64, rentedBuffer, out var byteCount))
+                    throw new FormatException("Invalid base64");
+                if (byteCount == 0 || byteCount > maxSize)
+                    throw new GraphQLException("Размер одного фото не должен превышать 5 МБ");
 
-            var settings = new MagickReadSettings { Format = DetectFormat(bytes), FrameIndex = 0, FrameCount = 1 };
-            var info = new MagickImageInfo();
-            info.Read(bytes, settings);
-            if (info.Width > 8000 || info.Height > 8000 || (long)info.Width * info.Height > 20_000_000)
-                throw new GraphQLException("Фото слишком большое. Максимум 20 мегапикселей и 8000 пикселей по стороне");
+                var span = new ReadOnlySpan<byte>(rentedBuffer, 0, byteCount);
+                var settings = new MagickReadSettings { Format = DetectFormat(span), FrameIndex = 0, FrameCount = 1 };
+                var info = new MagickImageInfo();
+                info.Read(span, settings);
+                if (info.Width > 8000 || info.Height > 8000 || (long)info.Width * info.Height > 20_000_000)
+                    throw new GraphQLException("Фото слишком большое. Максимум 20 мегапикселей и 8000 пикселей по стороне");
 
-            ct.ThrowIfCancellationRequested();
-            using var image = new MagickImage(bytes, settings);
-            image.AutoOrient();
-            if (image.Width > 2400 || image.Height > 2400) image.Resize(2400, 2400);
-            image.Strip();
-            image.Quality = 85;
-            return image.ToByteArray(MagickFormat.WebP);
+                ct.ThrowIfCancellationRequested();
+                using var image = new MagickImage(span, settings);
+                image.AutoOrient();
+                if (image.Width > 2400 || image.Height > 2400) image.Resize(2400, 2400);
+                image.Strip();
+                image.Quality = 85;
+                return image.ToByteArray(MagickFormat.WebP);
+            }, ct);
         }
         catch (Exception exception) when (exception is FormatException or MagickException)
         {
@@ -39,6 +46,7 @@ public sealed class FeedbackPhotoEncoder
         }
         finally
         {
+            ArrayPool<byte>.Shared.Return(rentedBuffer);
             processing.Release();
         }
     }

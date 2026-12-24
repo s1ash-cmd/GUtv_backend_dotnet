@@ -827,6 +827,7 @@ public class TelegramNotificationTests
 
     private sealed class RecordingHandler(AppDbContext db) : HttpMessageHandler
     {
+        private readonly Lock _sync = new();
         public List<SentRequest> Requests { get; } = [];
         public HashSet<long> BlockedChats { get; } = [];
 
@@ -845,10 +846,15 @@ public class TelegramNotificationTests
             var chatId = chatIdValue.ValueKind == JsonValueKind.Number
                 ? chatIdValue.GetInt64() : long.Parse(chatIdValue.GetString()!);
             var succeeded = !BlockedChats.Contains(chatId);
-            Requests.Add(new SentRequest(chatId, payload.GetProperty("text").GetString()!, payload,
-                succeeded, db.Database.CurrentTransaction is not null));
+            int messageId;
+            lock (_sync)
+            {
+                Requests.Add(new SentRequest(chatId, payload.GetProperty("text").GetString()!, payload,
+                    succeeded, db.Database.CurrentTransaction is not null));
+                messageId = Requests.Count;
+            }
             var json = succeeded
-                ? JsonSerializer.Serialize(new { ok = true, result = new { message_id = Requests.Count, date = 0,
+                ? JsonSerializer.Serialize(new { ok = true, result = new { message_id = messageId, date = 0,
                     chat = new { id = chatId, type = "private" }, text = "sent" } })
                 : "{\"ok\":false,\"error_code\":403,\"description\":\"Forbidden: bot was blocked by the user\"}";
             return new HttpResponseMessage(succeeded ? HttpStatusCode.OK : HttpStatusCode.Forbidden)

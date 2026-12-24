@@ -47,6 +47,9 @@ public class EquipmentQueries
         ClaimsPrincipal claimsPrincipal,
         EquipmentService equipmentService)
     {
+        if (Enum.TryParse<UserRole>(claimsPrincipal.FindFirstValue(ClaimTypes.Role), out var role))
+            return equipmentService.GetAvailableToRoleAsync(role);
+
         var userId = CurrentUserClaims.GetRequiredUserId(claimsPrincipal);
         return equipmentService.GetAvailableToUserAsync(userId);
     }

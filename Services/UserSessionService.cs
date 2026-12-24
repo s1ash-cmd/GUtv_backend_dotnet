@@ -55,23 +55,41 @@ public class UserSessionService(AppDbContext db, UserService userService, AuthSe
         await using var transaction = await db.Database.BeginTransactionAsync();
         try
         {
-            var session = await db.UserSessions.AsNoTracking().SingleOrDefaultAsync(s => s.RefreshTokenHash == hash)
-                ?? throw new GraphQLException("Недействительный refresh token");
-            // Lock the account before its sessions, matching logout-all.
-            // This also serializes role upgrades with administrative role changes.
-            var user = await LockUserAsync(session.UserId);
             var now = DateTime.UtcNow;
+            Guid sessionId;
+            User user;
+            if (db.Database.IsNpgsql())
+            {
+                // Join UserSessions with Users and lock ONLY the Users row (matching LogoutAll lock order)
+                // so lookup + row lock happen in one roundtrip instead of two.
+                var locked = await LockUserForActiveRefreshNpgsqlAsync(hash, now);
+                if (locked is null)
+                    throw new GraphQLException("Недействительный refresh token");
+                (sessionId, user) = locked.Value;
+            }
+            else
+            {
+                var session = await db.UserSessions.AsNoTracking().SingleOrDefaultAsync(s => s.RefreshTokenHash == hash)
+                    ?? throw new GraphQLException("Недействительный refresh token");
+                if (session.RevokedAt != null || session.ExpiresAt <= now)
+                    throw new GraphQLException("Недействительный refresh token");
+                // Lock the account before its sessions, matching logout-all.
+                // This also serializes role upgrades with administrative role changes.
+                user = await LockUserAsync(session.UserId);
+                sessionId = session.Id;
+            }
+            now = DateTime.UtcNow;
             var expiresAt = now.AddDays(7);
             var token = authService.GenerateRefreshToken();
             var updated = await db.UserSessions
-                .Where(s => s.Id == session.Id && s.RefreshTokenHash == hash && s.RevokedAt == null && s.ExpiresAt > now)
+                .Where(s => s.Id == sessionId && s.RefreshTokenHash == hash && s.RevokedAt == null && s.ExpiresAt > now)
                 .ExecuteUpdateAsync(setters => setters
                     .SetProperty(s => s.RefreshTokenHash, HashRefreshToken(token))
                     .SetProperty(s => s.LastUsedAt, now)
                     .SetProperty(s => s.ExpiresAt, expiresAt));
             if (updated != 1) throw new GraphQLException("Недействительный refresh token");
             user = await userService.EnsureRoleUpgradeOnAuthorizationAsync(user);
-            var accessToken = authService.GenerateAccessToken(user, session.Id);
+            var accessToken = authService.GenerateAccessToken(user, sessionId);
             await transaction.CommitAsync();
             return new RefreshedSession(user, accessToken, token, expiresAt);
         }
@@ -110,16 +128,82 @@ public class UserSessionService(AppDbContext db, UserService userService, AuthSe
         return true;
     }
 
+    private async Task<(Guid SessionId, User User)?> LockUserForActiveRefreshNpgsqlAsync(string tokenHash, DateTime now)
+    {
+        var result = await PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            await using var cmd = new Npgsql.NpgsqlCommand("""
+                SELECT s."Id",
+                       u."Id", u."Login", u."PasswordHash", u."Name", u."AvatarSeed", u."AvatarUrl",
+                       u."TelegramChatId", u."TelegramUsername", u."TelegramLinkCode", u."TelegramLinkCodeExpiry",
+                       u."Role", u."SkipAutoOsnovaUpgrade", u."Banned", u."BanReason", u."JoinYear"
+                FROM "UserSessions" s
+                INNER JOIN "Users" u ON u."Id" = s."UserId"
+                WHERE s."RefreshTokenHash" = @hash AND s."RevokedAt" IS NULL AND s."ExpiresAt" > @now
+                FOR UPDATE OF u
+                """, connection, transaction);
+            cmd.WithParam("hash", tokenHash).WithParam("now", now);
+
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct))
+                return ((Guid SessionId, User User)?)null;
+
+            var sessionId = reader.GetGuid(0);
+            var user = new User
+            {
+                Id = reader.GetInt32(1),
+                Login = reader.GetString(2),
+                PasswordHash = reader.GetString(3),
+                Name = reader.GetString(4),
+                AvatarSeed = reader.GetNullableString(5),
+                AvatarUrl = reader.GetNullableString(6),
+                TelegramChatId = reader.IsDBNull(7) ? null : reader.GetInt64(7),
+                TelegramUsername = reader.GetNullableString(8),
+                TelegramLinkCode = reader.GetNullableString(9),
+                TelegramLinkCodeExpiry = reader.IsDBNull(10) ? null : reader.GetUtcDateTime(10),
+                Role = (UserRole)reader.GetInt32(11),
+                SkipAutoOsnovaUpgrade = reader.GetBoolean(12),
+                Banned = reader.GetBoolean(13),
+                BanReason = reader.GetNullableString(14),
+                JoinYear = reader.GetInt32(15)
+            };
+            return (sessionId, user);
+        });
+
+        if (result is null)
+            return null;
+
+        // Track user cleanly so EnsureRoleUpgradeOnAuthorizationAsync persists role upgrades if eligible.
+        foreach (var entry in db.ChangeTracker.Entries<User>())
+        {
+            if (entry.Entity.Id == result.Value.User.Id)
+            {
+                entry.State = EntityState.Detached;
+                break;
+            }
+        }
+        db.Attach(result.Value.User);
+        return result;
+    }
+
     internal async Task<User> LockUserAsync(int userId)
     {
+        // Detach any previously tracked instance so the locked read always loads fresh values in one roundtrip.
+        foreach (var entry in db.ChangeTracker.Entries<User>())
+        {
+            if (entry.Entity.Id == userId)
+            {
+                entry.State = EntityState.Detached;
+                break;
+            }
+        }
+
         // SQLite regression tests serialize writes in their database transaction.
         var query = db.Database.IsNpgsql()
             ? db.Users.FromSqlInterpolated($"SELECT * FROM \"Users\" WHERE \"Id\" = {userId} FOR UPDATE")
             : db.Users.Where(u => u.Id == userId);
-        var user = await query.SingleOrDefaultAsync()
+        return await query.SingleOrDefaultAsync()
             ?? throw new GraphQLException("Пользователь не найден");
-        await db.Entry(user).ReloadAsync();
-        return user;
     }
 
     private static string? NormalizeUserAgent(string? value)

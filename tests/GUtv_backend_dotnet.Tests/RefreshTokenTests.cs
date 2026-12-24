@@ -102,7 +102,7 @@ public class RefreshTokenTests
         db.Users.Add(new User
         {
             Id = 1, Login = "test-user", Name = "Test user", Role = UserRole.User,
-            JoinYear = DateTime.UtcNow.Year - 1
+            JoinYear = DateTime.UtcNow.Year - 2
         });
         db.UserSessions.Add(new UserSession { Id = Guid.NewGuid(), UserId = 1,
             RefreshTokenHash = UserSessionService.HashRefreshToken("original-token"),

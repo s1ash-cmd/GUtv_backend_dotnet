@@ -36,6 +36,30 @@ internal static class AdvisoryLocks
             cancellationToken);
     }
 
+    // Acquires multiple locks of the same group in deterministic ascending order in one PostgreSQL roundtrip.
+    public static async Task AcquireManyAsync(
+        AppDbContext db,
+        AdvisoryLockGroup group,
+        IReadOnlyList<int> sortedEntityIds,
+        CancellationToken cancellationToken = default,
+        bool executeOnRelationalTestProvider = false)
+    {
+        if (sortedEntityIds.Count == 0)
+            return;
+
+        if (sortedEntityIds.Count == 1 || !db.Database.IsNpgsql())
+        {
+            foreach (var entityId in sortedEntityIds)
+                await AcquireAsync(db, group, entityId, cancellationToken, executeOnRelationalTestProvider);
+            return;
+        }
+
+        var ids = sortedEntityIds is int[] array ? array : sortedEntityIds.ToArray();
+        await db.Database.ExecuteSqlInterpolatedAsync(
+            $"SELECT pg_advisory_xact_lock({(int)group}, ordered.id) FROM (SELECT DISTINCT id FROM unnest({ids}) AS id ORDER BY id) AS ordered",
+            cancellationToken);
+    }
+
     public static async Task<bool> TryAcquireAsync(
         AppDbContext db,
         AdvisoryLockGroup group,

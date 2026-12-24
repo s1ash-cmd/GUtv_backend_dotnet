@@ -10,6 +10,10 @@ namespace GUtv_backend_dotnet.GraphQL.Queries;
 [ExtendObjectType(typeof(Query))]
 public class UserQueries
 {
+    private static readonly Func<AppDbContext, int, Task<User?>> UserByIdNoTrackingQuery =
+        EF.CompileAsyncQuery((AppDbContext ctx, int id) =>
+            ctx.Users.AsNoTracking().FirstOrDefault(u => u.Id == id));
+
     public Task<PasswordResetStatus> GetPasswordResetStatus(string token, [Service] PasswordService passwords,
         IHttpContextAccessor context, RequestRateLimiter limiter)
     {
@@ -31,7 +35,7 @@ public class UserQueries
     [UseFiltering]
     [UseSorting]
     [GraphQLDeprecated("Возвращает всех пользователей сразу. Используйте usersPage.")]
-    public IQueryable<User> GetUsers(AppDbContext db) => db.Users;
+    public IQueryable<User> GetUsers(AppDbContext db) => db.Users.AsNoTracking();
 
     [Authorize(Roles = ["Admin"])]
     public Task<UserPagePayload> GetUsersPage(
@@ -49,8 +53,10 @@ public class UserQueries
     {
         var userId = CurrentUserClaims.GetRequiredUserId(httpContextAccessor.HttpContext?.User);
 
-        return await db.Users.FirstOrDefaultAsync(u => u.Id == userId)
-            ?? throw new GraphQLException("Пользователь не найден");
+        var user = PostgresBatchHelper.IsStandardNpgsql(db)
+            ? await UserByIdNoTrackingQuery(db, userId)
+            : await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId);
+        return user ?? throw new GraphQLException("Пользователь не найден");
     }
 
     [Authorize(Roles = ["Admin"])]
@@ -59,7 +65,9 @@ public class UserQueries
         if (id <= 0)
             throw new GraphQLException("Некорректный ID");
 
-        return await db.Users.FirstOrDefaultAsync(u => u.Id == id)
-            ?? throw new GraphQLException("Пользователь не найден");
+        var user = PostgresBatchHelper.IsStandardNpgsql(db)
+            ? await UserByIdNoTrackingQuery(db, id)
+            : await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == id);
+        return user ?? throw new GraphQLException("Пользователь не найден");
     }
 }

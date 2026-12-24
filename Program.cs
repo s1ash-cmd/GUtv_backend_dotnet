@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Security.Claims;
 using System.Text;
 using GUtv_backend_dotnet.Data;
@@ -6,15 +7,42 @@ using GUtv_backend_dotnet.Services;
 using GUtv_backend_dotnet.Services.Telegram;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.ResponseCompression;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.IdentityModel.Tokens;
+using Npgsql;
 using Telegram.Bot;
 
 var builder = WebApplication.CreateBuilder(args);
 LoggingDefaults.Apply(builder.Logging, builder.Configuration);
 
-builder.Services.AddDbContext<AppDbContext>(options =>
-    options.UseNpgsql(builder.Configuration.GetConnectionString("DefaultConnection")));
+var connectionString = builder.Configuration.GetConnectionString("DefaultConnection")
+    ?? throw new InvalidOperationException("Database connection string is not set");
+var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
+if (!connectionString.Contains("Max Auto Prepare", StringComparison.OrdinalIgnoreCase) &&
+    !connectionString.Contains("MaxAutoPrepare", StringComparison.OrdinalIgnoreCase))
+{
+    dataSourceBuilder.ConnectionStringBuilder.MaxAutoPrepare = 128;
+    dataSourceBuilder.ConnectionStringBuilder.AutoPrepareMinUsages = 2;
+}
+var dbDataSource = dataSourceBuilder.Build();
+builder.Services.AddSingleton(dbDataSource);
+builder.Services.AddDbContextPool<AppDbContext>(options =>
+    options.UseNpgsql(dbDataSource), poolSize: 128);
+
+builder.Services.AddResponseCompression(options =>
+{
+    options.Providers.Add<BrotliCompressionProvider>();
+    options.Providers.Add<GzipCompressionProvider>();
+    options.MimeTypes = ResponseCompressionDefaults.MimeTypes.Concat([
+        "application/json",
+        "application/graphql-response+json"
+    ]);
+});
+builder.Services.Configure<BrotliCompressionProviderOptions>(options =>
+    options.Level = CompressionLevel.Fastest);
+builder.Services.Configure<GzipCompressionProviderOptions>(options =>
+    options.Level = CompressionLevel.Fastest);
 
 var jwtKey = builder.Configuration["Jwt:Key"]
     ?? throw new InvalidOperationException("JWT Key is not set");
@@ -73,7 +101,7 @@ builder.Services.AddSingleton<EquipmentImageStore>();
 builder.Services.AddSingleton<AnnouncementImageStore>();
 builder.Services.AddScoped<EquipmentPhotoService>();
 builder.Services.AddScoped<UserAvatarService>();
-builder.Services.AddScoped<AuthService>();
+builder.Services.AddSingleton<AuthService>();
 builder.Services.AddScoped<UserSessionService>();
 builder.Services.AddScoped<PasswordService>();
 builder.Services.AddScoped<EquipmentService>();
@@ -110,6 +138,7 @@ builder.Services.AddGutvGraphQL(builder.Environment);
 var app = builder.Build();
 
 app.UseForwardedHeaders();
+app.UseResponseCompression();
 app.UseCors("ConfiguredOrigins");
 app.UseAuthentication();
 app.UseMiddleware<SessionAuthenticationMiddleware>();
@@ -125,9 +154,9 @@ app.MapGet("/health", async (AppDbContext db, CancellationToken cancellationToke
         : Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
 });
 
-MapWebpImageEndpoint<AvatarImageStore>(app, "/avatars/{filename}");
-MapWebpImageEndpoint<EquipmentImageStore>(app, "/equipment-photos/{filename}");
-MapWebpImageEndpoint<AnnouncementImageStore>(app, "/announcement-photos/{filename}");
+app.MapImageEndpoint<AvatarImageStore>("/avatars/{filename}");
+app.MapImageEndpoint<EquipmentImageStore>("/equipment-photos/{filename}");
+app.MapImageEndpoint<AnnouncementImageStore>("/announcement-photos/{filename}");
 
 using (var scope = app.Services.CreateScope())
 {
@@ -136,25 +165,3 @@ using (var scope = app.Services.CreateScope())
 }
 
 app.Run();
-
-static void MapWebpImageEndpoint<TStore>(WebApplication app, string pattern)
-    where TStore : ImageFileStore
-{
-    app.MapGet(pattern, (string filename, TStore images, HttpContext context) =>
-    {
-        var path = images.GetPath(filename);
-        if (path is null) return Results.NotFound();
-
-        try
-        {
-            var stream = File.OpenRead(path);
-            context.Response.Headers.CacheControl = "public,max-age=31536000,immutable";
-            context.Response.Headers["X-Content-Type-Options"] = "nosniff";
-            return Results.File(stream, "image/webp");
-        }
-        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
-        {
-            return Results.NotFound();
-        }
-    });
-}

@@ -2,6 +2,8 @@ using GUtv_backend_dotnet.Data;
 using GUtv_backend_dotnet.Models;
 using HotChocolate;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace GUtv_backend_dotnet.Services;
 
@@ -12,13 +14,23 @@ public class CartService(AppDbContext db, BookingService bookingService)
     public const string ReplaceRequiredCode = "CART_REPLACE_REQUIRED";
     public const string BookingChangedCode = "BOOKING_CHANGED";
 
+    private static readonly Func<AppDbContext, int, Task<Cart?>> CartByUserIdNoTrackingQuery =
+        EF.CompileAsyncQuery((AppDbContext ctx, int userId) =>
+            ctx.Carts
+                .AsNoTracking()
+                .Include(c => c.Items)
+                .ThenInclude(i => i.EqModel)
+                .FirstOrDefault(c => c.UserId == userId));
+
     public async Task<Cart> GetOrCreateCartAsync(int userId)
     {
-        var existing = await db.Carts
-            .AsNoTracking()
-            .Include(c => c.Items)
-            .ThenInclude(i => i.EqModel)
-            .FirstOrDefaultAsync(c => c.UserId == userId);
+        var existing = PostgresBatchHelper.IsStandardNpgsql(db)
+            ? await CartByUserIdNoTrackingQuery(db, userId)
+            : await db.Carts
+                .AsNoTracking()
+                .Include(c => c.Items)
+                .ThenInclude(i => i.EqModel)
+                .FirstOrDefaultAsync(c => c.UserId == userId);
         if (existing is not null)
             return existing;
 
@@ -67,6 +79,9 @@ public class CartService(AppDbContext db, BookingService bookingService)
         if (modelIds.Length == 0)
             return [];
 
+        if (db.Database.IsNpgsql())
+            return await GetEquipmentOptionsBatchNpgsqlAsync(userId, modelIds, start, end);
+
         var cart = await db.Carts.AsNoTracking()
             .Where(c => c.UserId == userId)
             .Select(c => new
@@ -85,6 +100,10 @@ public class CartService(AppDbContext db, BookingService bookingService)
             .Distinct()
             .ToArray() ?? [];
 
+        var hasDates = start.HasValue;
+        var startVal = start.GetValueOrDefault();
+        var endVal = end.GetValueOrDefault();
+
         var items = await db.EqItems.AsNoTracking()
             .Where(item => modelIds.Contains(item.EqModelId) &&
                            (item.ArchivedAt == null || selectedInCart.Contains(item.Id)))
@@ -97,16 +116,18 @@ public class CartService(AppDbContext db, BookingService bookingService)
                 item.EqModelId,
                 item.InventoryNumber,
                 item.Operable,
-                Archived = item.ArchivedAt != null
+                Archived = item.ArchivedAt != null,
+                Available = item.ArchivedAt != null
+                    ? (bool?)false
+                    : !hasDates
+                        ? (bool?)null
+                        : item.Operable && !item.BookingItems.Any(bookingItem =>
+                            (!excludedBookingId.HasValue || bookingItem.BookingId != excludedBookingId.Value) &&
+                            (bookingItem.Booking.Status == BookingStatus.Pending ||
+                             bookingItem.Booking.Status == BookingStatus.Approved) &&
+                            startVal < bookingItem.EndDate && endVal > bookingItem.StartDate)
             })
             .ToListAsync();
-
-        HashSet<int>? availableIds = start.HasValue
-            ? (await EquipmentAvailability.ForPeriod(db.EqItems, start.Value, end!.Value, excludedBookingId)
-                .Where(item => modelIds.Contains(item.EqModelId))
-                .Select(item => item.Id)
-                .ToListAsync()).ToHashSet()
-            : null;
 
         var byModel = items
             .GroupBy(item => item.EqModelId)
@@ -116,7 +137,7 @@ public class CartService(AppDbContext db, BookingService bookingService)
                     item.Id,
                     item.InventoryNumber,
                     item.Operable,
-                    item.Archived ? false : (availableIds is null ? null : availableIds.Contains(item.Id)),
+                    item.Available,
                     item.Archived)).ToList());
 
         return modelIds
@@ -126,11 +147,95 @@ public class CartService(AppDbContext db, BookingService bookingService)
             .ToList();
     }
 
+    private Task<List<CartModelEquipmentOptions>> GetEquipmentOptionsBatchNpgsqlAsync(
+        int userId, int[] modelIds, DateTime? start, DateTime? end) =>
+        PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            var hasDates = start.HasValue;
+            var startUtc = hasDates ? PostgresBatchHelper.ToUtc(start!.Value) : DateTime.UnixEpoch;
+            var endUtc = hasDates ? PostgresBatchHelper.ToUtc(end!.Value) : DateTime.UnixEpoch;
+
+            await using var cmd = new NpgsqlCommand("""
+                WITH cart_ctx AS (
+                    SELECT c."Id" AS "CartId", c."EditingBookingId"
+                    FROM "Carts" c
+                    WHERE c."UserId" = @userId
+                    LIMIT 1
+                ),
+                selected_in_cart AS (
+                    SELECT DISTINCT unnest(ci."SelectedItemIds") AS "EqItemId"
+                    FROM cart_ctx cc
+                    INNER JOIN "CartItems" ci ON ci."CartId" = cc."CartId"
+                    WHERE ci."EqModelId" = ANY(@modelIds)
+                ),
+                busy AS (
+                    SELECT DISTINCT bi."EqItemId"
+                    FROM "BookingItems" bi
+                    INNER JOIN "Bookings" b ON b."Id" = bi."BookingId"
+                    WHERE @hasDates
+                      AND bi."EndDate" > @start
+                      AND bi."StartDate" < @end
+                      AND b."Status" IN (0, 2)
+                      AND bi."BookingId" IS DISTINCT FROM (SELECT "EditingBookingId" FROM cart_ctx)
+                )
+                SELECT i."Id",
+                       i."EqModelId",
+                       i."InventoryNumber",
+                       i."Operable",
+                       (i."ArchivedAt" IS NOT NULL) AS "Archived",
+                       CASE
+                           WHEN i."ArchivedAt" IS NOT NULL THEN FALSE
+                           WHEN NOT @hasDates THEN NULL
+                           WHEN NOT i."Operable" THEN FALSE
+                           ELSE NOT EXISTS (SELECT 1 FROM busy WHERE busy."EqItemId" = i."Id")
+                       END AS "Available"
+                FROM "EqItems" i
+                WHERE i."EqModelId" = ANY(@modelIds)
+                  AND (i."ArchivedAt" IS NULL OR i."Id" IN (SELECT "EqItemId" FROM selected_in_cart))
+                ORDER BY (i."ArchivedAt" IS NOT NULL), i."InventoryNumber", i."Id"
+                """, connection, transaction);
+            cmd.WithParam("userId", userId)
+               .WithParam("modelIds", modelIds)
+               .WithParam("hasDates", hasDates)
+               .WithParam("start", startUtc)
+               .WithParam("end", endUtc);
+
+            var byModel = new Dictionary<int, List<CartEquipmentOption>>(modelIds.Length);
+            await using var reader = await cmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var modelId = reader.GetInt32(1);
+                if (!byModel.TryGetValue(modelId, out var list))
+                    byModel[modelId] = list = new List<CartEquipmentOption>(8);
+
+                list.Add(new CartEquipmentOption(
+                    reader.GetInt32(0),
+                    reader.GetString(2),
+                    reader.GetBoolean(3),
+                    reader.IsDBNull(5) ? null : reader.GetBoolean(5),
+                    reader.GetBoolean(4)));
+            }
+
+            var result = new List<CartModelEquipmentOptions>(modelIds.Length);
+            foreach (var modelId in modelIds)
+                result.Add(new CartModelEquipmentOptions(modelId, byModel.GetValueOrDefault(modelId) ?? []));
+            return result;
+        });
+
     public async Task<List<CartEquipmentOption>> GetEquipmentOptionsAsync(
         int userId, int eqModelId, DateTime? start, DateTime? end)
     {
         if (start.HasValue != end.HasValue || (start.HasValue && start >= end))
             throw new GraphQLException("Укажите корректный период бронирования");
+
+        if (eqModelId <= 0)
+            return [];
+
+        if (db.Database.IsNpgsql())
+        {
+            var batch = await GetEquipmentOptionsBatchNpgsqlAsync(userId, [eqModelId], start, end);
+            return batch.Count > 0 ? batch[0].Options : [];
+        }
 
         var cart = await db.Carts.AsNoTracking()
             .Where(c => c.UserId == userId)
@@ -146,23 +251,37 @@ public class CartService(AppDbContext db, BookingService bookingService)
         // Editing may reuse its own assignments. The edit target is set only after checking access.
         var excludedBookingId = cart?.EditingBookingId;
         var selectedInCart = cart?.SelectedIds ?? [];
+        var hasDates = start.HasValue;
+        var startVal = start.GetValueOrDefault();
+        var endVal = end.GetValueOrDefault();
         var options = await db.EqItems.AsNoTracking()
             .Where(item => item.EqModelId == eqModelId &&
                            (item.ArchivedAt == null || selectedInCart.Contains(item.Id)))
             .OrderBy(item => item.ArchivedAt != null)
             .ThenBy(item => item.InventoryNumber)
             .ThenBy(item => item.Id)
-            .Select(item => new { item.Id, item.InventoryNumber, item.Operable, Archived = item.ArchivedAt != null })
+            .Select(item => new
+            {
+                item.Id,
+                item.InventoryNumber,
+                item.Operable,
+                Archived = item.ArchivedAt != null,
+                Available = item.ArchivedAt != null
+                    ? (bool?)false
+                    : !hasDates
+                        ? (bool?)null
+                        : item.Operable && !item.BookingItems.Any(bookingItem =>
+                            (!excludedBookingId.HasValue || bookingItem.BookingId != excludedBookingId.Value) &&
+                            (bookingItem.Booking.Status == BookingStatus.Pending ||
+                             bookingItem.Booking.Status == BookingStatus.Approved) &&
+                            startVal < bookingItem.EndDate && endVal > bookingItem.StartDate)
+            })
             .ToListAsync();
-        var availableIds = start.HasValue
-            ? await EquipmentAvailability.ForModel(db.EqItems, eqModelId, start.Value, end!.Value, excludedBookingId)
-                .Select(item => item.Id).ToListAsync()
-            : null;
         return options.Select(item => new CartEquipmentOption(
             item.Id,
             item.InventoryNumber,
             item.Operable,
-            item.Archived ? false : (availableIds is null ? null : availableIds.Contains(item.Id)),
+            item.Available,
             item.Archived)).ToList();
     }
 
@@ -244,9 +363,17 @@ public class CartService(AppDbContext db, BookingService bookingService)
 
         // A GraphQL mutation may reuse this context for several root fields. Reload cart state
         // after taking the lock instead of retaining an earlier field's tracked snapshot.
-        foreach (var entry in db.ChangeTracker.Entries()
-                     .Where(entry => entry.Entity is Cart or CartItem).ToList())
-            entry.State = EntityState.Detached;
+        List<Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry>? toDetach = null;
+        foreach (var entry in db.ChangeTracker.Entries())
+        {
+            if (entry.Entity is Cart or CartItem)
+                (toDetach ??= []).Add(entry);
+        }
+        if (toDetach is not null)
+        {
+            foreach (var entry in toDetach)
+                entry.State = EntityState.Detached;
+        }
 
         try
         {
@@ -319,10 +446,10 @@ public class CartService(AppDbContext db, BookingService bookingService)
     {
         var cart = await GetCartTrackedAsync(userId);
         EnsureCartEditContext(cart, expectedEditingBookingId, expectedEditingRevision, expectedCartRevision);
-        var eqModel = await db.EqModels.FindAsync(eqModelId)
+        var item = cart.Items.FirstOrDefault(i => i.EqModelId == eqModelId);
+        var eqModel = item?.EqModel ?? await db.EqModels.FindAsync(eqModelId)
             ?? throw new GraphQLException("Модель оборудования не найдена");
 
-        var item = cart.Items.FirstOrDefault(i => i.EqModelId == eqModelId);
         var existingIds = item?.SelectedItemIds ?? [];
         var selectedIds = existingIds.Concat(selectedItemId.HasValue ? [selectedItemId.Value] : Array.Empty<int>()).ToArray();
         await ValidateSelectionAsync(eqModelId, selectedIds.Length, selectedIds, existingIds);
@@ -332,9 +459,11 @@ public class CartService(AppDbContext db, BookingService bookingService)
             {
                 CartId = cart.Id,
                 EqModelId = eqModel.Id,
+                EqModel = eqModel,
                 Quantity = selectedIds.Length,
                 SelectedItemIds = selectedIds
             };
+            cart.Items.Add(item);
             db.CartItems.Add(item);
         }
         else
@@ -346,7 +475,7 @@ public class CartService(AppDbContext db, BookingService bookingService)
         cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
-        return await GetOrCreateCartCoreAsync(userId);
+        return cart;
     }
 
     private async Task<Cart> SetCartItemSelectionCoreAsync(
@@ -362,6 +491,7 @@ public class CartService(AppDbContext db, BookingService bookingService)
         var item = cart.Items.FirstOrDefault(item => item.EqModelId == eqModelId);
         var existingIds = item?.SelectedItemIds ?? [];
         await ValidateSelectionAsync(eqModelId, selectedItemIds.Length, selectedItemIds, existingIds);
+        var isNewItem = item is null;
         if (item is null)
         {
             if (selectedItemIds.Length == 0)
@@ -374,7 +504,7 @@ public class CartService(AppDbContext db, BookingService bookingService)
         cart.Revision++;
         cart.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync();
-        return await GetOrCreateCartCoreAsync(userId);
+        return isNewItem ? await GetOrCreateCartCoreAsync(userId) : cart;
     }
 
     private async Task ValidateSelectionAsync(

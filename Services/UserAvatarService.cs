@@ -22,9 +22,18 @@ public class UserAvatarService(AppDbContext db, AvatarImageStore images)
         // Serialize replacements across processes so a concurrent upload/removal cannot orphan a previous image.
         await AdvisoryLocks.AcquireAsync(db, AdvisoryLockGroup.UserAvatar, userId, cancellationToken);
 
+        // Detach any previously tracked instance so the locked read fetches fresh state in one roundtrip.
+        foreach (var entry in db.ChangeTracker.Entries<User>())
+        {
+            if (entry.Entity.Id == userId)
+            {
+                entry.State = EntityState.Detached;
+                break;
+            }
+        }
+
         var user = await db.Users.FirstOrDefaultAsync(u => u.Id == userId, cancellationToken)
             ?? throw new GraphQLException("Пользователь не найден");
-        await db.Entry(user).ReloadAsync(cancellationToken);
         var previous = user.AvatarUrl;
         user.AvatarUrl = url;
         await db.SaveChangesAsync(cancellationToken);

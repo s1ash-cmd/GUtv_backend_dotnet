@@ -124,41 +124,37 @@ public class AnnouncementDeliveryWorker(
         if (!locked) return null;
 
         var now = DateTime.UtcNow;
-        while (true)
+        // Mark any due deliveries whose accounts are unlinked or banned in a single set-based update.
+        await db.AnnouncementDeliveries
+            .Where(d => d.SentAt == null && !d.Failed && d.NextAttemptAt <= now &&
+                        !db.Users.Any(u => !u.Banned && u.TelegramChatId == d.ChatId))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(d => d.Failed, true)
+                .SetProperty(d => d.LastError, "Аккаунт отвязан или заблокирован"), ct);
+
+        var delivery = await db.AnnouncementDeliveries.Include(d => d.Announcement)
+            .Where(d => d.SentAt == null && !d.Failed && d.NextAttemptAt <= now)
+            .OrderBy(d => d.NextAttemptAt).ThenBy(d => d.AnnouncementId)
+            .FirstOrDefaultAsync(ct);
+        if (delivery is null)
         {
-            var delivery = await db.AnnouncementDeliveries.Include(d => d.Announcement)
-                .Where(d => d.SentAt == null && !d.Failed && d.NextAttemptAt <= now)
-                .OrderBy(d => d.NextAttemptAt).ThenBy(d => d.AnnouncementId)
-                .FirstOrDefaultAsync(ct);
-            if (delivery is null)
-            {
-                await db.SaveChangesAsync(ct);
-                await transaction.CommitAsync(ct);
-                return null;
-            }
-
-            if (!await db.Users.AsNoTracking().AnyAsync(u => !u.Banned && u.TelegramChatId == delivery.ChatId, ct))
-            {
-                delivery.Failed = true;
-                delivery.LastError = "Аккаунт отвязан или заблокирован";
-                await db.SaveChangesAsync(ct);
-                continue;
-            }
-
-            delivery.NextAttemptAt = now.Add(ClaimLease);
-            await db.SaveChangesAsync(ct);
             await transaction.CommitAsync(ct);
-
-            return new ClaimedDelivery(
-                delivery.AnnouncementId,
-                delivery.ChatId,
-                delivery.Attempts,
-                delivery.PhotoSent,
-                delivery.Announcement.AuthorName,
-                delivery.Announcement.Title,
-                delivery.Announcement.Body,
-                delivery.Announcement.PhotoUrl);
+            return null;
         }
+
+        delivery.NextAttemptAt = now.Add(ClaimLease);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+
+        return new ClaimedDelivery(
+            delivery.AnnouncementId,
+            delivery.ChatId,
+            delivery.Attempts,
+            delivery.PhotoSent,
+            delivery.Announcement.AuthorName,
+            delivery.Announcement.Title,
+            delivery.Announcement.Body,
+            delivery.Announcement.PhotoUrl);
     }
 
     private async Task SendAnnouncementAsync(ClaimedDelivery claimed, CancellationToken ct)

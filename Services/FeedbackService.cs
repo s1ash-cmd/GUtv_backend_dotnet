@@ -3,6 +3,7 @@ using GUtv_backend_dotnet.Data;
 using GUtv_backend_dotnet.Models;
 using GUtv_backend_dotnet.Services.Telegram;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
 
 namespace GUtv_backend_dotnet.Services;
 
@@ -20,6 +21,9 @@ public sealed class FeedbackService(AppDbContext db, FeedbackPhotoEncoder encode
     public async Task<FeedbackPage> ListAsync(
         int? ownerId, int? beforeId, FeedbackKind? kind, FeedbackStatus? status, string? search, CancellationToken ct)
     {
+        if (db.Database.IsNpgsql())
+            return await ListNpgsqlAsync(ownerId, beforeId, kind, status, search, ct);
+
         var query = db.Feedbacks.AsNoTracking();
         FeedbackCounts? counts = null;
         if (ownerId is int userId)
@@ -44,8 +48,8 @@ public sealed class FeedbackService(AppDbContext db, FeedbackPhotoEncoder encode
             if (text.Length > 120) throw new GraphQLException("Поиск должен содержать не больше 120 символов");
             var id = int.TryParse(text.TrimStart('#', '№', ' '), out var number) ? number : 0;
             var pattern = "%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
-            query = query.Where(item => item.Id == id || EF.Functions.ILike(item.Subject, pattern) ||
-                EF.Functions.ILike(item.User.Name, pattern) || EF.Functions.ILike(item.User.Login, pattern));
+            query = query.Where(item => item.Id == id || EF.Functions.ILike(item.Subject, pattern, "\\") ||
+                EF.Functions.ILike(item.User.Name, pattern, "\\") || EF.Functions.ILike(item.User.Login, pattern, "\\"));
         }
 
         const int pageSize = 20;
@@ -57,6 +61,150 @@ public sealed class FeedbackService(AppDbContext db, FeedbackPhotoEncoder encode
             nextCursor = items[^1].Id;
         }
         return new FeedbackPage(items, nextCursor, counts);
+    }
+
+    private Task<FeedbackPage> ListNpgsqlAsync(
+        int? ownerId, int? beforeId, FeedbackKind? kind, FeedbackStatus? status, string? search, CancellationToken ct)
+    {
+        string? pattern = null;
+        int searchId = 0;
+        if (!string.IsNullOrWhiteSpace(search))
+        {
+            var text = search.Trim();
+            if (text.Length > 120) throw new GraphQLException("Поиск должен содержать не больше 120 символов");
+            searchId = int.TryParse(text.TrimStart('#', '№', ' '), out var number) ? number : 0;
+            pattern = "%" + text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%";
+        }
+
+        return PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, token) =>
+        {
+            const int pageSize = 20;
+            var filters = new List<string>(5);
+            if (ownerId.HasValue) filters.Add("f.\"UserId\" = @ownerId");
+            if (kind.HasValue) filters.Add("f.\"Kind\" = @kind");
+            if (status.HasValue) filters.Add("f.\"Status\" = @status");
+            if (beforeId.HasValue) filters.Add("f.\"Id\" < @beforeId");
+            if (pattern is not null)
+            {
+                filters.Add(@"(f.""Id"" = @searchId OR f.""Subject"" ILIKE @pattern ESCAPE '\' OR u.""Name"" ILIKE @pattern ESCAPE '\' OR u.""Login"" ILIKE @pattern ESCAPE '\')");
+            }
+            var whereSql = filters.Count == 0 ? "" : "WHERE " + string.Join(" AND ", filters);
+
+            await using var batch = new NpgsqlBatch(connection, transaction);
+
+            if (!ownerId.HasValue)
+            {
+                batch.AddCommand("""
+                    SELECT
+                        COUNT(*) FILTER (WHERE "Status" = 0)::int,
+                        COUNT(*) FILTER (WHERE "Status" = 1)::int,
+                        COUNT(*) FILTER (WHERE "Status" = 2)::int
+                    FROM "Feedbacks"
+                    """);
+            }
+
+            var pageCmd = batch.AddCommand($"""
+                SELECT f."Id", f."Kind", f."Subject", f."Message", f."Status", f."Reply", f."CreatedAt", f."Revision",
+                       u."Name", u."Login", u."Role", u."AvatarSeed", u."AvatarUrl"
+                FROM "Feedbacks" f
+                INNER JOIN "Users" u ON u."Id" = f."UserId"
+                {whereSql}
+                ORDER BY f."Id" DESC
+                LIMIT @limit
+                """)
+                .WithParam("limit", pageSize + 1);
+            if (ownerId.HasValue) pageCmd.WithParam("ownerId", ownerId.Value);
+            if (kind.HasValue) pageCmd.WithParam("kind", (int)kind.Value);
+            if (status.HasValue) pageCmd.WithParam("status", (int)status.Value);
+            if (beforeId.HasValue) pageCmd.WithParam("beforeId", beforeId.Value);
+            if (pattern is not null)
+            {
+                pageCmd.WithParam("searchId", searchId);
+                pageCmd.WithParam("pattern", pattern);
+            }
+
+            var photoCmd = batch.AddCommand($"""
+                WITH page_ids AS (
+                    SELECT f."Id"
+                    FROM "Feedbacks" f
+                    {(pattern is not null ? "INNER JOIN \"Users\" u ON u.\"Id\" = f.\"UserId\"" : "")}
+                    {whereSql}
+                    ORDER BY f."Id" DESC
+                    LIMIT @limit
+                )
+                SELECT p."FeedbackId", p."Id", p."Name"
+                FROM "FeedbackPhotos" p
+                INNER JOIN page_ids pi ON pi."Id" = p."FeedbackId"
+                WHERE p."FeedbackId" IS NOT NULL
+                ORDER BY p."FeedbackId", p."Position"
+                """)
+                .WithParam("limit", pageSize + 1);
+            if (ownerId.HasValue) photoCmd.WithParam("ownerId", ownerId.Value);
+            if (kind.HasValue) photoCmd.WithParam("kind", (int)kind.Value);
+            if (status.HasValue) photoCmd.WithParam("status", (int)status.Value);
+            if (beforeId.HasValue) photoCmd.WithParam("beforeId", beforeId.Value);
+            if (pattern is not null)
+            {
+                photoCmd.WithParam("searchId", searchId);
+                photoCmd.WithParam("pattern", pattern);
+            }
+
+            await using var reader = await batch.ExecuteReaderAsync(token);
+
+            FeedbackCounts? counts = null;
+            if (!ownerId.HasValue)
+            {
+                if (await reader.ReadAsync(token))
+                    counts = new FeedbackCounts(reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2));
+                else
+                    counts = new FeedbackCounts(0, 0, 0);
+                await reader.NextResultAsync(token);
+            }
+
+            var items = new List<FeedbackItem>(pageSize + 1);
+            var attachmentsByFeedback = new Dictionary<int, List<FeedbackPhotoInfo>>(pageSize + 1);
+            while (await reader.ReadAsync(token))
+            {
+                var id = reader.GetInt32(0);
+                var attachments = new List<FeedbackPhotoInfo>();
+                attachmentsByFeedback[id] = attachments;
+                items.Add(new FeedbackItem(
+                    id,
+                    (FeedbackKind)reader.GetInt32(1),
+                    reader.GetString(2),
+                    reader.GetString(3),
+                    (FeedbackStatus)reader.GetInt32(4),
+                    reader.GetNullableString(5),
+                    reader.GetUtcDateTime(6),
+                    reader.GetInt32(7),
+                    new FeedbackAuthor(
+                        reader.GetString(8),
+                        reader.GetString(9),
+                        (UserRole)reader.GetInt32(10),
+                        reader.GetNullableString(11),
+                        reader.GetNullableString(12)),
+                    attachments));
+            }
+
+            if (items.Count > 0)
+            {
+                await reader.NextResultAsync(token);
+                while (await reader.ReadAsync(token))
+                {
+                    var feedbackId = reader.GetInt32(0);
+                    if (attachmentsByFeedback.TryGetValue(feedbackId, out var list))
+                        list.Add(new FeedbackPhotoInfo(reader.GetInt32(1), reader.GetString(2)));
+                }
+            }
+
+            int? nextCursor = null;
+            if (items.Count > pageSize)
+            {
+                items.RemoveAt(pageSize);
+                nextCursor = items[^1].Id;
+            }
+            return new FeedbackPage(items, nextCursor, counts);
+        }, ct);
     }
 
     public async Task<FeedbackItem> GetAsync(int id, int? ownerId, CancellationToken ct) =>

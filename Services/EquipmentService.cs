@@ -3,6 +3,8 @@ using GUtv_backend_dotnet.Data;
 using GUtv_backend_dotnet.Models;
 using HotChocolate;
 using Microsoft.EntityFrameworkCore;
+using Npgsql;
+using NpgsqlTypes;
 
 namespace GUtv_backend_dotnet.Services;
 
@@ -11,6 +13,27 @@ public record EquipmentAvailabilityCount(int ModelId, int Count);
 public class EquipmentService(AppDbContext db, EquipmentImageStore? images = null)
 {
     public const int MaxInitialItemCount = 100;
+
+    private static readonly Func<AppDbContext, int, Task<EqModel?>> ModelByIdQuery =
+        EF.CompileAsyncQuery((AppDbContext ctx, int id) =>
+            ctx.EqModels
+                .AsNoTracking()
+                .Include(m => m.Photos.OrderBy(p => p.Order))
+                .FirstOrDefault(m => m.Id == id));
+
+    private static readonly Func<AppDbContext, int, Task<EqItem?>> ItemByIdQuery =
+        EF.CompileAsyncQuery((AppDbContext ctx, int id) =>
+            ctx.EqItems
+                .AsNoTracking()
+                .Include(i => i.EqModel)
+                .FirstOrDefault(i => i.Id == id));
+
+    private static readonly Func<AppDbContext, int, IAsyncEnumerable<EqItem>> ItemsByModelQuery =
+        EF.CompileAsyncQuery((AppDbContext ctx, int eqModelId) =>
+            ctx.EqItems
+                .AsNoTracking()
+                .Include(i => i.EqModel)
+                .Where(i => i.EqModelId == eqModelId && i.ArchivedAt == null));
 
     public async Task<EqModel> CreateModelAsync(CreateEqModelInput input)
     {
@@ -72,11 +95,66 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
 
     public async Task<List<EqModel>> GetAllModelsAsync()
     {
+        if (db.Database.IsNpgsql())
+            return await GetAllModelsNpgsqlAsync();
+
         return await db.EqModels
             .AsNoTracking()
             .Include(m => m.Photos.OrderBy(p => p.Order))
             .ToListAsync();
     }
+
+    private Task<List<EqModel>> GetAllModelsNpgsqlAsync() =>
+        PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            await using var batch = new NpgsqlBatch(connection, transaction);
+            batch.AddCommand("""
+                SELECT "Id", "Name", "Description", "Category", "Access", "AttributesJson"
+                FROM "EqModels"
+                """);
+            batch.AddCommand("""
+                SELECT "EqModelId", "Id", "Url", "Order"
+                FROM "EqPhotos"
+                ORDER BY "EqModelId", "Order", "Id"
+                """);
+
+            await using var reader = await batch.ExecuteReaderAsync(ct);
+            var models = new List<EqModel>(128);
+            var byId = new Dictionary<int, EqModel>(128);
+            while (await reader.ReadAsync(ct))
+            {
+                var model = new EqModel
+                {
+                    Id = reader.GetInt32(0),
+                    Name = reader.GetString(1),
+                    Description = reader.GetString(2),
+                    Category = (EqCategory)reader.GetInt32(3),
+                    Access = (EqAccess)reader.GetInt32(4),
+                    AttributesJson = reader.GetString(5),
+                    Photos = []
+                };
+                models.Add(model);
+                byId[model.Id] = model;
+            }
+
+            await reader.NextResultAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var modelId = reader.GetInt32(0);
+                if (byId.TryGetValue(modelId, out var model))
+                {
+                    model.Photos.Add(new EqPhoto
+                    {
+                        Id = reader.GetInt32(1),
+                        EqModelId = modelId,
+                        Url = reader.GetString(2),
+                        Order = reader.GetInt32(3)
+                    });
+                }
+            }
+
+            return models;
+        });
 
     public async Task<List<EqModel>> GetAllModelSummariesAsync()
     {
@@ -90,11 +168,13 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
         if (id <= 0)
             throw new GraphQLException("Некорректный ID");
 
-        return await db.EqModels
-            .AsNoTracking()
-            .Include(m => m.Photos.OrderBy(p => p.Order))
-            .FirstOrDefaultAsync(m => m.Id == id)
-            ?? throw new GraphQLException($"Модель оборудования с ID {id} не найдена");
+        var model = PostgresBatchHelper.IsStandardNpgsql(db)
+            ? await ModelByIdQuery(db, id)
+            : await db.EqModels
+                .AsNoTracking()
+                .Include(m => m.Photos.OrderBy(p => p.Order))
+                .FirstOrDefaultAsync(m => m.Id == id);
+        return model ?? throw new GraphQLException($"Модель оборудования с ID {id} не найдена");
     }
 
     public async Task<List<EqModel>> GetModelsByNameAsync(string name)
@@ -152,10 +232,13 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
     {
         var role = await db.Users.Where(u => u.Id == userId).Select(u => (UserRole?)u.Role).SingleOrDefaultAsync()
             ?? throw new GraphQLException("Пользователь не найден");
-        return await AccessibleModels(db.EqModels.AsNoTracking(), role)
+        return await GetAvailableToRoleAsync(role);
+    }
+
+    public Task<List<EqModel>> GetAvailableToRoleAsync(UserRole role) =>
+        AccessibleModels(db.EqModels.AsNoTracking(), role)
             .Include(m => m.Photos.OrderBy(p => p.Order))
             .ToListAsync();
-    }
 
     private static IQueryable<EqModel> AccessibleModels(IQueryable<EqModel> query, UserRole role) =>
         role switch
@@ -169,6 +252,9 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
 
     public async Task<List<EqModelWithItemsPayload>> GetModelsWithItemsAsync()
     {
+        if (db.Database.IsNpgsql())
+            return await GetModelsWithItemsNpgsqlAsync();
+
         var models = await db.EqModels
             .AsNoTracking()
             .AsSplitQuery()
@@ -188,6 +274,91 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
                 m.EqItems))
             .ToList();
     }
+
+    private Task<List<EqModelWithItemsPayload>> GetModelsWithItemsNpgsqlAsync() =>
+        PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+        {
+            await using var batch = new NpgsqlBatch(connection, transaction);
+            batch.AddCommand("""
+                SELECT "Id", "Name", "Description", "Category", "Access", "AttributesJson"
+                FROM "EqModels"
+                """);
+            batch.AddCommand("""
+                SELECT "EqModelId", "Id", "Url", "Order"
+                FROM "EqPhotos"
+                ORDER BY "EqModelId", "Order", "Id"
+                """);
+            batch.AddCommand("""
+                SELECT "EqModelId", "Id", "InventoryNumber", "Operable"
+                FROM "EqItems"
+                WHERE "ArchivedAt" IS NULL
+                ORDER BY "EqModelId", "Id"
+                """);
+
+            await using var reader = await batch.ExecuteReaderAsync(ct);
+            var payloads = new List<EqModelWithItemsPayload>(128);
+            var modelById = new Dictionary<int, (EqModel Model, List<EqPhoto> Photos, List<EqItem> Items)>(128);
+            while (await reader.ReadAsync(ct))
+            {
+                var id = reader.GetInt32(0);
+                var name = reader.GetString(1);
+                var description = reader.GetString(2);
+                var category = (EqCategory)reader.GetInt32(3);
+                var access = (EqAccess)reader.GetInt32(4);
+                var attributesJson = reader.GetString(5);
+                var photos = new List<EqPhoto>(2);
+                var items = new List<EqItem>(4);
+                var model = new EqModel
+                {
+                    Id = id,
+                    Name = name,
+                    Description = description,
+                    Category = category,
+                    Access = access,
+                    AttributesJson = attributesJson,
+                    Photos = photos,
+                    EqItems = items
+                };
+                modelById[id] = (model, photos, items);
+                payloads.Add(new EqModelWithItemsPayload(
+                    id, name, description, category, access, attributesJson, photos, items));
+            }
+
+            await reader.NextResultAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var modelId = reader.GetInt32(0);
+                if (modelById.TryGetValue(modelId, out var entry))
+                {
+                    entry.Photos.Add(new EqPhoto
+                    {
+                        Id = reader.GetInt32(1),
+                        EqModelId = modelId,
+                        Url = reader.GetString(2),
+                        Order = reader.GetInt32(3)
+                    });
+                }
+            }
+
+            await reader.NextResultAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var modelId = reader.GetInt32(0);
+                if (modelById.TryGetValue(modelId, out var entry))
+                {
+                    entry.Items.Add(new EqItem
+                    {
+                        Id = reader.GetInt32(1),
+                        EqModelId = modelId,
+                        EqModel = entry.Model,
+                        InventoryNumber = reader.GetString(2),
+                        Operable = reader.GetBoolean(3)
+                    });
+                }
+            }
+
+            return payloads;
+        });
 
     public async Task<EqModel> UpdateModelAsync(int id, CreateEqModelInput input)
     {
@@ -318,10 +489,23 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
             await db.SaveChangesAsync();
             if (transaction is not null) await transaction.CommitAsync();
 
-            return await db.EqItems
-                .AsNoTracking()
-                .Include(i => i.EqModel)
-                .FirstAsync(i => i.Id == item.Id);
+            return new EqItem
+            {
+                Id = item.Id,
+                EqModelId = item.EqModelId,
+                InventoryNumber = item.InventoryNumber,
+                Operable = item.Operable,
+                ArchivedAt = item.ArchivedAt,
+                EqModel = new EqModel
+                {
+                    Id = model.Id,
+                    Name = model.Name,
+                    Description = model.Description,
+                    Category = model.Category,
+                    Access = model.Access,
+                    AttributesJson = model.AttributesJson
+                }
+            };
         }
         catch
         {
@@ -345,23 +529,35 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
         if (id <= 0)
             throw new GraphQLException("Некорректный ID");
 
-        return await db.EqItems
-            .AsNoTracking()
-            .Include(i => i.EqModel)
-            .FirstOrDefaultAsync(i => i.Id == id)
-            ?? throw new GraphQLException($"Экземпляр оборудования с ID {id} не найден");
+        var item = PostgresBatchHelper.IsStandardNpgsql(db)
+            ? await ItemByIdQuery(db, id)
+            : await db.EqItems
+                .AsNoTracking()
+                .Include(i => i.EqModel)
+                .FirstOrDefaultAsync(i => i.Id == id);
+        return item ?? throw new GraphQLException($"Экземпляр оборудования с ID {id} не найден");
     }
 
     public async Task<List<EqItem>> GetItemsByModelAsync(int eqModelId)
     {
-        var items = await db.EqItems
-            .AsNoTracking()
-            .Include(i => i.EqModel)
-            .Where(i => i.EqModelId == eqModelId && i.ArchivedAt == null)
-            .ToListAsync();
+        List<EqItem> items;
+        if (PostgresBatchHelper.IsStandardNpgsql(db))
+        {
+            items = new List<EqItem>();
+            await foreach (var item in ItemsByModelQuery(db, eqModelId))
+                items.Add(item);
+        }
+        else
+        {
+            items = await db.EqItems
+                .AsNoTracking()
+                .Include(i => i.EqModel)
+                .Where(i => i.EqModelId == eqModelId && i.ArchivedAt == null)
+                .ToListAsync();
+        }
 
         // A non-empty result already proves the parent exists.
-        if (items.Count == 0 && !await db.EqModels.AnyAsync(m => m.Id == eqModelId))
+        if (items.Count == 0 && !await db.EqModels.AsNoTracking().AnyAsync(m => m.Id == eqModelId))
             throw new GraphQLException($"Модель оборудования с ID {eqModelId} не найдена");
 
         return items;
@@ -372,6 +568,43 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
     {
         if (start >= end)
             throw new GraphQLException("Дата начала должна быть раньше даты окончания");
+
+        if (db.Database.IsNpgsql())
+        {
+            var startUtc = PostgresBatchHelper.ToUtc(start);
+            var endUtc = PostgresBatchHelper.ToUtc(end);
+            return await PostgresBatchHelper.ExecuteConnectionAsync(db, async (connection, transaction, ct) =>
+            {
+                await using var cmd = new NpgsqlCommand("""
+                    WITH busy AS (
+                        SELECT DISTINCT bi."EqItemId"
+                        FROM "BookingItems" bi
+                        INNER JOIN "Bookings" b ON b."Id" = bi."BookingId"
+                        WHERE bi."EndDate" > @start
+                          AND bi."StartDate" < @end
+                          AND b."Status" IN (0, 2)
+                          AND (@userId IS NULL OR bi."BookingId" IS DISTINCT FROM (
+                              SELECT c."EditingBookingId" FROM "Carts" c WHERE c."UserId" = @userId LIMIT 1
+                          ))
+                    )
+                    SELECT i."EqModelId", COUNT(*)::int
+                    FROM "EqItems" i
+                    WHERE i."Operable"
+                      AND i."ArchivedAt" IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM busy WHERE busy."EqItemId" = i."Id")
+                    GROUP BY i."EqModelId"
+                    """, connection, transaction);
+                cmd.WithParam("start", startUtc)
+                   .WithParam("end", endUtc)
+                   .WithNullableParam("userId", userId, NpgsqlDbType.Integer);
+
+                var result = new List<EquipmentAvailabilityCount>(128);
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct))
+                    result.Add(new EquipmentAvailabilityCount(reader.GetInt32(0), reader.GetInt32(1)));
+                return result;
+            });
+        }
 
         var editingId = userId.HasValue
             ? await db.Carts.Where(cart => cart.UserId == userId.Value)
@@ -391,14 +624,15 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
         if (start >= end)
             throw new GraphQLException("Дата начала должна быть раньше даты окончания");
 
-        var modelExists = await db.EqModels.AnyAsync(m => m.Id == eqModelId);
-        if (!modelExists)
-            throw new GraphQLException($"Модель оборудования с ID {eqModelId} не найдена");
-
-        return await EquipmentAvailability.ForModel(db.EqItems, eqModelId, start, end)
+        var items = await EquipmentAvailability.ForModel(db.EqItems, eqModelId, start, end)
             .AsNoTracking()
             .Include(i => i.EqModel)
             .ToListAsync();
+
+        if (items.Count == 0 && !await db.EqModels.AsNoTracking().AnyAsync(m => m.Id == eqModelId))
+            throw new GraphQLException($"Модель оборудования с ID {eqModelId} не найдена");
+
+        return items;
     }
 
     public async Task<EqItem> ToggleItemAvailabilityAsync(int id)
@@ -471,8 +705,11 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
                     "Сначала отмените или завершите это бронирование.");
 
             // Carts store plain IDs, so nothing else removes the unit from them.
-            var cartItems = await db.CartItems.Where(ci => ci.EqModelId == item.EqModelId).ToListAsync();
-            foreach (var cartItem in cartItems.Where(ci => ci.SelectedItemIds.Contains(id)))
+            var cartItemsQuery = db.CartItems.Where(ci => ci.EqModelId == item.EqModelId);
+            var cartItems = db.Database.IsNpgsql()
+                ? await cartItemsQuery.Where(ci => ci.SelectedItemIds.Contains(id)).ToListAsync()
+                : (await cartItemsQuery.ToListAsync()).Where(ci => ci.SelectedItemIds.Contains(id)).ToList();
+            foreach (var cartItem in cartItems)
             {
                 cartItem.SelectedItemIds = cartItem.SelectedItemIds.Where(selected => selected != id).ToArray();
                 cartItem.Quantity = cartItem.SelectedItemIds.Length;
@@ -508,10 +745,11 @@ public class EquipmentService(AppDbContext db, EquipmentImageStore? images = nul
 
     private static int GetInventorySequence(string inventoryNumber)
     {
-        var parts = inventoryNumber.Split('-', StringSplitOptions.RemoveEmptyEntries);
-        return parts.Length > 0 && int.TryParse(parts[^1], out var sequence)
-            ? sequence
-            : 0;
+        var span = inventoryNumber.AsSpan().TrimEnd('-');
+        if (span.IsEmpty) return 0;
+        var lastDash = span.LastIndexOf('-');
+        var tail = lastDash >= 0 ? span[(lastDash + 1)..] : span;
+        return int.TryParse(tail, out var sequence) ? sequence : 0;
     }
 
     private static string NormalizeJson(string? json)

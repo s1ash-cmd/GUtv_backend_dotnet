@@ -33,6 +33,8 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         modelBuilder.Entity<User>()
             .HasIndex(u => u.TelegramLinkCode)
             .HasFilter("\"TelegramLinkCode\" IS NOT NULL");
+        modelBuilder.Entity<User>()
+            .HasIndex(u => new { u.Banned, u.Role });
 
         modelBuilder.Entity<PasswordResetRequest>().HasIndex(r => r.TokenHash).IsUnique();
         modelBuilder.Entity<PasswordResetRequest>().Property(r => r.TokenHash).HasMaxLength(64);
@@ -55,6 +57,15 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .IsDescending(false, true, true);
         modelBuilder.Entity<Booking>()
             .HasIndex(b => new { b.Status, b.EndTime, b.StartTime });
+        modelBuilder.Entity<Booking>()
+            .HasIndex(b => new { b.UserId, b.CreationTime, b.Id })
+            .IsDescending(false, true, true);
+        modelBuilder.Entity<Booking>()
+            .HasIndex(b => new { b.UserId, b.Status, b.CreationTime, b.Id })
+            .IsDescending(false, false, true, true);
+        modelBuilder.Entity<Booking>()
+            .HasIndex(b => new { b.Status, b.StartTime, b.EndTime, b.CreationTime, b.Id })
+            .HasFilter("\"Status\" IN (0, 2)");
 
         modelBuilder.Entity<BookingEquipmentChange>().HasKey(change => new { change.BookingId, change.Revision });
         modelBuilder.Entity<BookingEquipmentChange>().HasOne<Booking>().WithMany()
@@ -74,6 +85,9 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             item.HasIndex(f => new { f.UserId, f.RequestId }).IsUnique();
             item.HasIndex(f => new { f.UserId, f.Id });
             item.HasIndex(f => new { f.Status, f.Id });
+            item.HasIndex(f => new { f.Status, f.CreatedAt, f.Id })
+                .IsDescending(false, true, true)
+                .HasFilter("\"Status\" IN (0, 1)");
             item.Property(f => f.Subject).HasMaxLength(120);
             item.Property(f => f.Message).HasMaxLength(3000);
             item.Property(f => f.Reply).HasMaxLength(3000);
@@ -83,6 +97,9 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
         {
             photo.HasIndex(p => new { p.UserId, p.RequestId, p.Position }).IsUnique();
             photo.HasIndex(p => p.CreatedAt).HasFilter("\"FeedbackId\" IS NULL");
+            photo.HasIndex(p => new { p.FeedbackId, p.Position })
+                .IncludeProperties(p => new { p.Id, p.Name })
+                .HasFilter("\"FeedbackId\" IS NOT NULL");
             photo.Property(p => p.Name).HasMaxLength(160);
             photo.HasOne<User>().WithMany().HasForeignKey(p => p.UserId).OnDelete(DeleteBehavior.Cascade);
             photo.HasOne(p => p.Feedback).WithMany(f => f.Photos)
@@ -98,8 +115,27 @@ public class AppDbContext(DbContextOptions<AppDbContext> options) : DbContext(op
             .IsUnique();
 
         modelBuilder.Entity<EqItem>()
+            .HasIndex(e => e.EqModelId);
+        modelBuilder.Entity<EqItem>()
             .HasIndex(e => e.InventoryNumber)
             .IsUnique();
+        modelBuilder.Entity<EqItem>()
+            .HasIndex(e => new { e.EqModelId, e.Operable, e.Id })
+            .HasFilter("\"ArchivedAt\" IS NULL");
+
+        modelBuilder.Entity<EqPhoto>()
+            .HasIndex(p => new { p.EqModelId, p.Order })
+            .IncludeProperties(p => new { p.Id, p.Url });
+
+        modelBuilder.Entity<BookingItem>()
+            .HasIndex(bi => new { bi.BookingId, bi.Id })
+            .IncludeProperties(bi => new { bi.EqItemId, bi.StartDate, bi.EndDate, bi.IsReturned });
+        modelBuilder.Entity<BookingItem>()
+            .HasIndex(bi => new { bi.EqItemId, bi.EndDate, bi.StartDate })
+            .IncludeProperties(bi => new { bi.BookingId, bi.IsReturned });
+        modelBuilder.Entity<BookingItem>()
+            .HasIndex(bi => new { bi.EndDate, bi.StartDate })
+            .IncludeProperties(bi => new { bi.BookingId, bi.EqItemId });
 
         modelBuilder.Entity<Cart>()
             .HasIndex(c => c.UserId)

@@ -20,6 +20,8 @@ public class User
     public DateTime? TelegramLinkCodeExpiry { get; set; }
 
     public UserRole Role { get; set; } = UserRole.User;
+    [GraphQLIgnore]
+    public bool SkipAutoOsnovaUpgrade { get; set; }
     public bool Banned { get; set; }
     public string? BanReason { get; set; }
     public int JoinYear { get; set; }
